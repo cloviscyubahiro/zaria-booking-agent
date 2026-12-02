@@ -454,6 +454,7 @@ export class Engine {
     const removals = [];
     const changes = [];
     const checks = []; // for the admin: bookings in a regular client's slot
+    const regularsNow = []; // a regular team's booking starting within the hour: the attendants hear
 
     for (const ev of events) {
       // A booking the admin asked to ignore: logged, nobody told.
@@ -508,6 +509,9 @@ export class Engine {
           log.info(`[engine] booking inside ${regular}'s usual slot on ${b.facility}, ${b.date.label} - asking admin to check`);
           checks.push({ booking: b, client: regular, inside: true });
         }
+        // No team alert either way. Booked so late that its reminder time has
+        // passed with no reminder sent: the attendants hear now, by name.
+        if (this.isLastMinute(b, n) && !this.reminderSent(b, n)) regularsNow.push({ booking: b, client: regular });
       } else {
         if (offWin) {
           // Booked in hours a regular gave up that date (schedule change): a
@@ -536,6 +540,7 @@ export class Engine {
       for (const b of soonAdds) await this.announceNew(b, n);
     }
     if (laterAdds.length) this.waitForMorning('new-booking', laterAdds.map(newRef));
+    for (const { booking, client } of regularsNow) await this.lastMinuteToAttendants(booking, n, client);
 
     // Events: the team and the admin, with the teams to call.
     for (const b of eventAdds) {
@@ -660,10 +665,17 @@ export class Engine {
     return b.ranges[b.ranges.length - 1].endHour * 60 <= this.minuteOfDay(n);
   }
 
-  async lastMinuteToAttendants(b, n) {
+  // Has a reminder already gone out today for the session this booking starts?
+  reminderSent(b, n) {
+    const iso = isoDate(this.today(n));
+    const start = b.ranges[0].startHour;
+    return this.settings.attendantReminderMinutes.some((m) => this.reminders.has(`rem|${iso}|${b.facilityId}|${start}|${m}`));
+  }
+
+  async lastMinuteToAttendants(b, n, client = null) {
     const r = b.ranges[0];
     const minutesToStart = r.startHour * 60 - this.minuteOfDay(n);
-    await this.send('last-minute', fmt.lastMinute({ startHour: r.startHour, endHour: r.endHour, client: null }, b.facility, minutesToStart), recipients(this.cfg, 'attendants'));
+    await this.send('last-minute', fmt.lastMinute({ startHour: r.startHour, endHour: r.endHour, client }, b.facility, minutesToStart), recipients(this.cfg, 'attendants'));
     const iso = isoDate(this.today(n));
     for (const mb of this.settings.attendantReminderMinutes) this.reminders.add(`rem|${iso}|${b.facilityId}|${r.startHour}|${mb}`);
     store.saveReminders(this.reminders);

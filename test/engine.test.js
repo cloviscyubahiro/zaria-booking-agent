@@ -1223,3 +1223,34 @@ test('alerts saved by the previous version still reach the morning update', asyn
   await engine.minuteTick();
   assert.match(phone.kind('daily')[0].text, /New since yesterday:\nNew: Multi-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\)\nCancelled: Multi-Purpose Court, Fri 9 Oct/);
 });
+
+// ---------- regular teams' bookings are silent; a last-minute one tells the attendants ----------
+
+test('a regular team booked at the last minute: one "starting soon" to the attendants, naming the team', async () => {
+  const { clock, ticqet, phone, engine } = setup({ at: '2026-10-09T13:00:00Z', regulars: COURT_REGULARS });
+  await engine.tick();
+  clock.set('2026-10-09T14:10:00Z');
+  ticqet.add(FRI9, { id: 'hz', seats: ['15', '16'] });
+  await engine.tick();
+  await engine.minuteTick();
+  assert.deepEqual(phone.sent.map((m) => [m.kind, m.to]), [['last-minute', ATTENDANT]]);
+  assert.match(phone.sent[0].text, /Multi-Purpose Court, today 3:00-5:00 PM: Horizon \(regular client\), just booked on Ticqet\./);
+  clock.set('2026-10-09T14:45:00Z');
+  await engine.minuteTick();
+  assert.equal(phone.sent.length, 1, 'no reminders after it');
+});
+
+test("a regular team's booking made the day before sends nothing; the reminder names the team", async () => {
+  // Passes before this task too: it guards that a regular team's booking stays silent.
+  const { clock, ticqet, phone, engine } = setup({ at: '2026-10-08T18:00:00Z', regulars: COURT_REGULARS });
+  await engine.tick();
+  ticqet.add(FRI9, { id: 'hz', seats: ['15', '16'] });
+  await engine.tick();
+  assert.equal(phone.sent.length, 0);
+  clock.set('2026-10-09T14:00:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  const reminders = phone.kind('reminder');
+  assert.deepEqual(to(reminders), [ATTENDANT]);
+  assert.match(reminders[0].text, /Multi-Purpose Court, today 3:00-5:00 PM: Horizon \(regular client\)\.\nPlease open it and have balls ready by 2:45 PM\./);
+});

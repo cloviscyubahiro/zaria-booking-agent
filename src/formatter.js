@@ -224,15 +224,17 @@ export function reminder(items, minutesBefore, isFirst, readyByMinutes) {
 }
 
 // A booking made less than an hour before it starts (or after it started).
-// Attendants get this one message instead of their usual two reminders.
+// Attendants get this one message instead of their usual reminder. A regular
+// team's booking names the team (`client`).
 export function lastMinute(session, facility, minutesToStart) {
   const range = formatRange(session.startHour, session.endHour);
+  const team = session.client ? `: ${session.client} (regular client)` : '';
   const action = minutesToStart <= 0
     ? 'It has already started - please open it now.'
     : `Starts in ${minutesToStart} min. Please open it and have balls ready.`;
   return [
     `${HEAD}: Booking starting soon`,
-    `${facility}, today ${range}, just booked on Ticqet.`,
+    `${facility}, today ${range}${team}, just booked on Ticqet.`,
     action,
   ].join('\n');
 }

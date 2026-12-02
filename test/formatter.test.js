@@ -171,7 +171,9 @@ test('every message uses plain SMS characters, and alerts fit in one SMS', () =>
   const all = [
     fmt.newBooking(booking, COURT), fmt.cancelledBooking(booking, COURT, 'Oxygen 250'),
     fmt.changedBooking(booking, booking, COURT), fmt.reminder([s], 60, true, 1005),
-    fmt.reminder([s], 15, false, 0), fmt.lastMinute(s, COURT, 40), fmt.lastMinute(s, COURT, -5),
+    fmt.reminder([s], 15, false, 0), fmt.lastMinute({ ...s, client: null }, COURT, 40), fmt.lastMinute({ ...s, client: null }, COURT, -5),
+    // A regular team named in a last-minute message may take two SMS (email is the channel in use).
+    fmt.lastMinute(s, COURT, 40),
     fmt.dailyUpdate(day, [{ name: COURT, sessions: [s] }], { overnight: ['New: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM (2 hrs)'] }),
     fmt.bookingsDigest([booking, booking]), fmt.regularSlotCheck([{ booking, client: 'MTN', inside: true }]),
     fmt.openRegularSlots([{ day, facility: COURT, client: 'MTN', range: { startHour: 17, endHour: 19 } }]),
@@ -187,4 +189,11 @@ test('every message uses plain SMS characters, and alerts fit in one SMS', () =>
   ];
   for (const m of all) assert.deepEqual(nonGsmChars(m), [], m);
   for (const m of all.slice(0, 7)) assert.equal(smsSegments(m), 1, `one SMS: ${m}`);
+});
+
+test('lastMinute names a regular team', () => {
+  assert.equal(fmt.lastMinute({ startHour: 15, endHour: 17, client: 'Horizon' }, COURT, 50).split('\n')[1],
+    'Multi-Purpose Court, today 3:00-5:00 PM: Horizon (regular client), just booked on Ticqet.');
+  assert.equal(fmt.lastMinute({ startHour: 15, endHour: 17, client: null }, COURT, 50).split('\n')[1],
+    'Multi-Purpose Court, today 3:00-5:00 PM, just booked on Ticqet.');
 });
