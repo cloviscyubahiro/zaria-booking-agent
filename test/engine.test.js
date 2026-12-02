@@ -139,7 +139,7 @@ test('a new booking is announced to the team after the settle time, not before',
   await engine.tick();
   const nb = phone.kind('new-booking');
   assert.deepEqual(to(nb), [TEAM1, ATTENDANT, TEAM3].sort(), 'team only, not the admin');
-  assert.match(nb[0].text, /New booking\nMulti-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\)/);
+  assert.match(nb[0].text, /Online booking\nMulti-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\)/);
   assert.doesNotMatch(nb[0].text, /Paid/i);
 });
 
@@ -356,7 +356,7 @@ test('quiet hours: alerts are held and ride along with the daily update', async 
   const daily = phone.kind('daily');
   assert.deepEqual(to(daily), [TEAM1, ATTENDANT, TEAM3].sort());
   assert.match(daily[0].text, /Today, Wed 7 Oct/);
-  assert.match(daily[0].text, /Overnight:\nNew: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM \(2 hrs\)/);
+  assert.match(daily[0].text, /New since yesterday:\nOnline booking: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM \(2 hrs\)/);
   assert.equal(phone.kind('new-booking').length, 0, 'not sent separately as well');
 });
 
@@ -375,7 +375,7 @@ test('on Monday the weekly overview replaces the daily and carries the overnight
   assert.match(weekly[0].text, /Week of Mon 12 Oct - Sun 18 Oct/);
   assert.match(weekly[0].text, /Tue 5-7PM MTN/);
   assert.match(weekly[0].text, /Thu 6-7PM Ticqet/);
-  assert.match(weekly[0].text, /Overnight:\nNew: Multi-Purpose Court, Thu 15 Oct, 6:00-7:00 PM \(1 hr\)/);
+  assert.match(weekly[0].text, /New since yesterday:\nOnline booking: Multi-Purpose Court, Thu 15 Oct, 6:00-7:00 PM \(1 hr\)/);
   assert.equal(engine.deferred.length, 0);
 });
 
@@ -586,7 +586,7 @@ test('pitches added to a running agent: their bookings are noted quietly, everyo
 
   s.ticqet.add('Wednesday 14 October 2026', { id: 'w', seats: ['20'] }, PITCH_B);
   await engine.tick();
-  assert.match(s.phone.kind('new-booking')[0].text, /New booking\n5-a-side Pitch B, Wed 14 Oct, 8:00-9:00 PM \(1 hr\)/);
+  assert.match(s.phone.kind('new-booking')[0].text, /Online booking\n5-a-side Pitch B, Wed 14 Oct, 8:00-9:00 PM \(1 hr\)/);
   const log = readLog();
   assert.ok(log.some((e) => e.event === 'first-seen' && e.facility === '5-a-side Pitch A' && e.id === 'lc'));
 });
@@ -689,7 +689,7 @@ test('an event booked overnight: in the morning update, and a same-day call list
   clock.set('2026-10-10T06:30:00Z');
   await engine.tick();
   await engine.minuteTick();
-  assert.match(phone.kind('daily')[0].text, /Overnight:\nEvent booked: Multi-Purpose Court, Sat 10 Oct, 7:00 AM-5:00 PM \(10 hrs\)/);
+  assert.match(phone.kind('daily')[0].text, /New since yesterday:\nEvent booked: Multi-Purpose Court, Sat 10 Oct, 7:00 AM-5:00 PM \(10 hrs\)/);
   const today = phone.kind('event-day');
   assert.equal(today.length, 4);
   assert.match(today[0].text, /^ZARIA COURT: Event today, Sat 10 Oct\n.*\nPlease call these teams - Multi-Purpose Court is not available today:\n6:00-8:00 PM Weekend Club \(regular\)$/);
@@ -1052,7 +1052,7 @@ test("the wait counts from Ticqet's creation time when it is known", async () =>
   ticqet.add(THU8, { id: 'young', seats: ['10', '11'] });
   await engine.tick();
   assert.equal(phone.kind('new-booking').length, 3, "'old' has been on Ticqet for 6 minutes: announced at once");
-  assert.match(phone.kind('new-booking')[0].text, /Wed 7 Oct/);
+  assert.match(phone.kind('new-booking')[0].text, /Multi-Purpose Court, tomorrow 10:00 AM/, "'old' is Wednesday's");
   clock.addMinutes(2);
   await engine.tick();
   assert.equal(phone.kind('new-booking').length, 3, "'young' is 4 minutes old");
@@ -1114,4 +1114,112 @@ test('a held booking re-written by Ticqet during the wait is announced once', as
   assert.equal(phone.kind('new-booking').length, 3, 'once, 5 minutes after the first record');
   assert.deepEqual(engine.bookingsOn({ ticqetEventId: COURT }, { label: WED7 }).map((b) => b.id), ['b2']);
   assert.ok(!readLog().some((e) => e.event === 'gone-unconfirmed'), 'not logged as gone');
+});
+
+// ---------- today and tomorrow straight away; the rest in the morning update ----------
+
+test('bookings for today and tomorrow are emailed at once; later ones wait for the next morning update', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'soon', seats: ['10', '11'] });
+  ticqet.add(THU8, { id: 'later', seats: ['10', '11'] });
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 3);
+  assert.equal(phone.kind('new-booking')[0].text, 'ZARIA COURT: Online booking\nMulti-Purpose Court, tomorrow 10:00 AM-12:00 PM (2 hrs)');
+  clock.set('2026-10-06T14:00:00Z');
+  await engine.minuteTick();
+  assert.equal(phone.kind('overnight').length, 0, 'a waiting line is never sent on its own');
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  assert.match(phone.kind('daily')[0].text, /\nNew since yesterday:\nOnline booking: Multi-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\)$/);
+});
+
+test('a later booking cancelled before the morning update: neither line is in it', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  ticqet.add(THU8, { id: 'x', seats: ['10', '11'] });
+  await engine.tick();
+  ticqet.remove(THU8, 'x');
+  await engine.tick();
+  assert.equal(phone.sent.length, 0, 'nothing sent');
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  assert.equal(phone.kind('daily').length, 3);
+  assert.doesNotMatch(phone.kind('daily')[0].text, /New since yesterday/);
+  assert.ok(readLog().some((e) => e.event === 'removed' && e.id === 'x'), 'the Bookings Log keeps it');
+});
+
+test('a booking held by quiet hours and cancelled before the morning: nothing about it', async () => {
+  const { clock, ticqet, phone, engine } = setup({ at: '2026-10-06T23:30:00Z', settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'q', seats: ['10', '11'] });
+  await engine.tick();
+  clock.set('2026-10-07T01:00:00Z');
+  ticqet.remove(WED7, 'q');
+  await engine.tick();
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  const daily = phone.kind('daily');
+  assert.equal(daily.length, 3);
+  assert.doesNotMatch(daily[0].text, /New since yesterday|10:00 AM-12:00 PM/, 'neither the booking nor its cancellation');
+  assert.deepEqual(phone.sent.filter((m) => m.to !== ADMIN).map((m) => m.kind), ['daily', 'daily', 'daily'], 'nothing else was sent');
+});
+
+test('a waiting booking whose hours change: the morning line shows the new hours, nothing is sent', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  ticqet.add(THU8, { id: 'x', seats: ['10', '11'] });
+  await engine.tick();
+  ticqet.set(THU8, [{ id: 'x', seats: ['14', '15'] }]);
+  await engine.tick();
+  assert.equal(phone.sent.length, 0);
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  const text = phone.kind('daily')[0].text;
+  assert.match(text, /\nNew since yesterday:\nOnline booking: Multi-Purpose Court, Thu 8 Oct, 2:00-4:00 PM \(2 hrs\)$/);
+  assert.doesNotMatch(text, /10:00 AM/);
+});
+
+test('cancellations of bookings people were told about follow the same rule', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { instantAlertDays: 2 } });
+  ticqet.set(WED7, [{ id: 'a', seats: ['10', '11'] }]);
+  ticqet.set(THU8, [{ id: 'b', seats: ['10', '11'] }]);
+  await engine.tick();
+  ticqet.remove(WED7, 'a');
+  ticqet.remove(THU8, 'b');
+  await engine.tick();
+  assert.equal(phone.kind('cancelled').length, 3, "only Wednesday's, to the team");
+  assert.equal(phone.kind('cancelled')[0].text, 'ZARIA COURT: Booking cancelled\nMulti-Purpose Court, tomorrow 10:00 AM-12:00 PM (2 hrs) is now FREE.');
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  assert.match(phone.kind('daily')[0].text, /\nNew since yesterday:\nCancelled: Multi-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\) \(now free\)$/);
+});
+
+test('a later event booking is a line in the morning update', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  ticqet.add(THU8, { id: 'ev', seats: hours(8, 16) });
+  await engine.tick();
+  assert.equal(phone.kind('event-booked').length, 0);
+  clock.set('2026-10-07T06:30:00Z');
+  await engine.tick();
+  await engine.minuteTick();
+  assert.match(phone.kind('daily')[0].text, /\nNew since yesterday:\nEvent booked: Multi-Purpose Court, Thu 8 Oct, 8:00 AM-4:00 PM \(8 hrs\)$/);
+});
+
+test('alerts saved by the previous version still reach the morning update', async () => { // Review Focus 4
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zaria-engine-'));
+  fs.writeFileSync(path.join(dir, 'deferred.json'), JSON.stringify([{
+    audience: 'team', kind: 'bookings-digest', at: '2026-10-06T23:30:00Z',
+    lines: ['New: Multi-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM (2 hrs)', 'Cancelled: Multi-Purpose Court, Fri 9 Oct, 6:00-8:00 PM (2 hrs) (now free)'],
+  }]));
+  const { phone, engine } = setup({ at: '2026-10-07T06:30:00Z', dir, settings: { instantAlertDays: 2 } });
+  await engine.tick();
+  await engine.minuteTick();
+  assert.match(phone.kind('daily')[0].text, /New since yesterday:\nNew: Multi-Purpose Court, Thu 8 Oct, 10:00 AM-12:00 PM \(2 hrs\)\nCancelled: Multi-Purpose Court, Fri 9 Oct/);
 });

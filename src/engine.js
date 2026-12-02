@@ -470,7 +470,9 @@ export class Engine {
       if (ev.type === 'changed') {
         const a = ev.after;
         store.appendBookingLog({ event: 'changed', at: this.stamp(), facility: a.facility, facilityId: a.facilityId, date: a.date.label, id: a.id, from: ev.before.slots, to: a.slots });
-        if (!this.isPast(a, n)) changes.push(ev);
+        if (this.isPast(a, n)) continue;
+        if (this.rewriteUntold(a)) continue; // nobody was told yet: its waiting line shows the new hours
+        changes.push(ev);
         continue;
       }
       const b = ev.booking;
@@ -485,6 +487,7 @@ export class Engine {
         continue;
       }
       if (ev.type === 'removed') {
+        if (this.dropUntold(b)) continue; // nobody was told it was booked: nobody is told it is gone
         removals.push({ booking: b, regular: regular || (offWin ? offWin.client : null) });
       } else if (isEvent) {
         eventAdds.push(b);
@@ -519,18 +522,26 @@ export class Engine {
     }
 
     const max = this.settings.maxAlertsAtOnce ?? 5;
+    const newRef = (b) => ({ line: fmt.overnightLine('new', b), id: b.id, type: 'new' });
 
-    // New bookings: one message each, or one summary if many arrive together.
-    if (teamAdds.length > max) {
-      log.warn(`[engine] ${teamAdds.length} new bookings at once - sending one summary`);
-      await this.teamAlert('bookings-digest', fmt.bookingsDigest(teamAdds), teamAdds.map((b) => fmt.overnightLine('new', b)));
-      for (const b of teamAdds) if (this.isLastMinute(b, n)) await this.lastMinuteToAttendants(b, n);
+    // New bookings for today and tomorrow: one message each, or one summary if
+    // many arrive together. Later dates: a line in the next morning update.
+    const soonAdds = teamAdds.filter((b) => this.isSoon(b.date, n));
+    const laterAdds = teamAdds.filter((b) => !this.isSoon(b.date, n));
+    if (soonAdds.length > max) {
+      log.warn(`[engine] ${soonAdds.length} new bookings at once - sending one summary`);
+      await this.teamAlert('bookings-digest', fmt.bookingsDigest(soonAdds), soonAdds.map(newRef));
+      for (const b of soonAdds) if (this.isLastMinute(b, n)) await this.lastMinuteToAttendants(b, n);
     } else {
-      for (const b of teamAdds) await this.announceNew(b, n);
+      for (const b of soonAdds) await this.announceNew(b, n);
     }
+    if (laterAdds.length) this.waitForMorning('new-booking', laterAdds.map(newRef));
 
     // Events: the team and the admin, with the teams to call.
-    for (const b of eventAdds) await this.announceEvent(b, n);
+    for (const b of eventAdds) {
+      if (this.isSoon(b.date, n)) await this.announceEvent(b, n);
+      else this.waitForMorning('event-booked', [{ line: fmt.overnightLine('event', b), id: b.id, type: 'event' }]);
+    }
 
     // Cancellations: many vanishing at once is far more likely a Ticqet glitch
     // or data change than real cancellations - tell the admin, not the team.
@@ -539,45 +550,60 @@ export class Engine {
       await this.adminAlert('mass-removal', fmt.massRemoval(removals.map((r) => r.booking)));
     } else {
       for (const { booking, regular } of removals) {
-        await this.teamAlert('cancelled', fmt.cancelledBooking(booking, booking.facility, regular), [fmt.overnightLine('cancelled', booking)]);
+        const ref = { line: fmt.overnightLine('cancelled', booking), id: booking.id, type: 'cancelled' };
+        if (this.isSoon(booking.date, n)) await this.teamAlert('cancelled', fmt.cancelledBooking(booking, booking.facility, regular, this.whenWord(booking.date, n)), [ref]);
+        else this.waitForMorning('cancelled', [ref]);
       }
     }
 
     for (const c of changes) {
-      await this.teamAlert('changed', fmt.changedBooking(c.before, c.after, c.after.facility), [fmt.overnightLine('changed', c.before, c.after)]);
+      const ref = { line: fmt.overnightLine('changed', c.before, c.after), id: c.after.id, type: 'changed' };
+      if (this.isSoon(c.after.date, n)) await this.teamAlert('changed', fmt.changedBooking(c.before, c.after, c.after.facility, this.whenWord(c.after.date, n)), [ref]);
+      else this.waitForMorning('changed', [ref]);
     }
 
     if (checks.length) await this.adminAlert('regular-slot-check', fmt.regularSlotCheck(checks));
   }
 
   async announceNew(b, n) {
-    const text = fmt.newBooking(b, b.facility);
-    const line = fmt.overnightLine('new', b);
+    const text = fmt.newBooking(b, b.facility, this.whenWord(b.date, n));
+    const ref = { line: fmt.overnightLine('new', b), id: b.id, type: 'new' };
     if (this.isLastMinute(b, n)) {
       // Attendants get ONE immediate "starting soon" message instead of their
-      // two reminders; the rest of the team gets the normal new-booking alert.
+      // reminders; the rest of the team gets the normal new-booking alert.
       await this.lastMinuteToAttendants(b, n);
       const attendants = new Set(recipients(this.cfg, 'attendants'));
-      await this.teamAlert('new-booking', text, [line], recipients(this.cfg, 'team').filter((p) => !attendants.has(p)));
+      await this.teamAlert('new-booking', text, [ref], recipients(this.cfg, 'team').filter((p) => !attendants.has(p)));
     } else {
-      await this.teamAlert('new-booking', text, [line]);
+      await this.teamAlert('new-booking', text, [ref]);
     }
   }
 
   // A booking long enough to be an event or setup. For today or tomorrow this
   // also counts as the day-before event notice.
   async announceEvent(b, n) {
-    const today = this.today(n);
-    const when = sameDay(b.date, today) ? 'today' : sameDay(b.date, addDays(today, 1)) ? 'tomorrow' : null;
+    const when = this.whenWord(b.date, n);
     const f = this.facilities.find((x) => x.ticqetEventId === b.facilityId);
     const info = f ? this.eventInfo(f, b.date) : null;
     const teams = (info ? info.teams : []).filter((t) => when !== 'today' || t.startHour * 60 > this.minuteOfDay(n));
     const held = this.inQuietHours(n);
-    await this.teamAlert('event-booked', fmt.eventBooked({ booking: b, facility: b.facility, when, teams }), [fmt.overnightLine('event', b)], this.eventRecipients());
+    await this.teamAlert('event-booked', fmt.eventBooked({ booking: b, facility: b.facility, when, teams }), [{ line: fmt.overnightLine('event', b), id: b.id, type: 'event' }], this.eventRecipients());
     if (when && !held) {
       this.jobs[`event|${isoDate(b.date)}|${b.facilityId}`] = this.stamp();
       this.saveJobs();
     }
+  }
+
+  // Close enough to be emailed straight away (instantAlertDays 2 = today and
+  // tomorrow, by the facility's calendar). Later dates wait for the morning update.
+  isSoon(date, n = this.now()) {
+    return daysBetween(this.today(n), date) < (this.settings.instantAlertDays ?? 2);
+  }
+
+  // 'today' / 'tomorrow' for a date, else null (the message gives the date).
+  whenWord(date, n = this.now()) {
+    const d = daysBetween(this.today(n), date);
+    return d === 0 ? 'today' : d === 1 ? 'tomorrow' : null;
   }
 
   // Today, and starting within the first-reminder lead time (or already running).
@@ -647,15 +673,54 @@ export class Engine {
   // 2) Sending
   // ======================================================================
 
-  // Team alerts wait for the morning update during quiet hours.
-  async teamAlert(kind, text, lines, to = recipients(this.cfg, 'team')) {
+  // Team alerts wait for the morning update during quiet hours: one line per
+  // booking (refs = [{ line, id, type }], type new / cancelled / changed / event).
+  async teamAlert(kind, text, refs, to = recipients(this.cfg, 'team')) {
     if (this.inQuietHours()) {
-      this.deferred.push({ audience: 'team', kind, lines, at: this.stamp() });
-      store.saveDeferred(this.deferred);
+      this.keepLines(kind, refs, null);
       log.info(`[engine] quiet hours - ${kind} held for the morning update`);
       return;
     }
     await this.send(kind, text, to);
+  }
+
+  // A booking for a date after tomorrow: a line in the next morning update,
+  // never sent on its own.
+  waitForMorning(kind, refs) {
+    this.keepLines(kind, refs, 'morning');
+    log.info(`[engine] ${kind} for a later date - kept for the next morning update`);
+  }
+
+  keepLines(kind, refs, wait) {
+    for (const r of refs) {
+      this.deferred.push({ audience: 'team', kind, lines: [r.line], id: r.id, type: r.type, at: this.stamp(), ...(wait ? { wait } : {}) });
+    }
+    store.saveDeferred(this.deferred);
+  }
+
+  // The waiting line of a booking nobody has been told about yet (held by
+  // quiet hours or waiting for the morning), if there is one.
+  untold(id) {
+    return this.deferred.find((d) => d.audience === 'team' && d.id === id && (d.type === 'new' || d.type === 'event')) || null;
+  }
+
+  // An untold booking was cancelled: drop its lines, tell nobody.
+  dropUntold(b) {
+    if (!this.untold(b.id)) return false;
+    this.deferred = this.deferred.filter((d) => !(d.audience === 'team' && d.id === b.id && ['new', 'event', 'changed'].includes(d.type)));
+    store.saveDeferred(this.deferred);
+    log.info(`[engine] ${b.facility}, ${b.date.label}: ${b.id} cancelled before anyone was told - nothing sent`);
+    return true;
+  }
+
+  // An untold booking's hours changed: its waiting line shows the new hours.
+  rewriteUntold(after) {
+    const d = this.untold(after.id);
+    if (!d) return false;
+    d.lines = [fmt.overnightLine(d.type, after)];
+    store.saveDeferred(this.deferred);
+    log.info(`[engine] ${after.facility}, ${after.date.label}: ${after.id} changed before anyone was told - its waiting line updated`);
+    return true;
   }
 
   // Admin notes also wait for the morning during quiet hours.
@@ -725,10 +790,10 @@ export class Engine {
     await this.send('send-cap', fmt.alertsPaused(sent, cap), recipients(this.cfg, 'admin'));
   }
 
-  takeDeferred(audience) {
-    const taken = this.deferred.filter((d) => d.audience === audience);
+  takeDeferred(audience, keep = () => true) {
+    const taken = this.deferred.filter((d) => d.audience === audience && keep(d));
     if (taken.length) {
-      this.deferred = this.deferred.filter((d) => d.audience !== audience);
+      this.deferred = this.deferred.filter((d) => !taken.includes(d));
       store.saveDeferred(this.deferred);
     }
     return taken;
@@ -935,14 +1000,15 @@ export class Engine {
   }
 
   // Alerts held overnight normally ride along with the morning update. If that
-  // update is already done (or was missed), send them on their own.
+  // update is already done (or was missed), send them on their own. Lines for
+  // later dates (wait: 'morning') are never sent on their own.
   async flushDeferredIfDue() {
     if (!this.deferred.length) return;
     const n = this.now();
     if (this.inQuietHours(n)) return;
     const today = this.today(n);
     if (!this.morningDone(today, n)) return; // the morning update will carry them
-    const team = this.takeDeferred('team');
+    const team = this.takeDeferred('team', (d) => !d.wait);
     if (team.length) await this.send('overnight', fmt.overnightUpdates(team.flatMap((d) => d.lines)), recipients(this.cfg, 'team'));
     await this.flushAdminDeferred();
   }

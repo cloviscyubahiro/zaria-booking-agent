@@ -75,11 +75,19 @@ function weekItem(s) {
 
 // ---------- team alerts ----------
 
-// A new online booking on Ticqet.
-export function newBooking(booking, facility = booking.facility) {
+// "Multi-Purpose Court, tomorrow 9:00-11:00 PM (2 hrs)" for today or tomorrow
+// (`when`), else "Multi-Purpose Court, Thu 8 Oct, 9:00-11:00 PM (2 hrs)".
+function whereWhen(facility, booking, when) {
+  return when
+    ? `${facility}, ${when} ${rangesText(booking.ranges)}`
+    : `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)}`;
+}
+
+// A new online booking on Ticqet. `when` = 'today' / 'tomorrow' / null.
+export function newBooking(booking, facility = booking.facility, when = null) {
   return [
-    `${HEAD}: New booking`,
-    `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)}`,
+    `${HEAD}: Online booking`,
+    whereWhen(facility, booking, when),
   ].join('\n');
 }
 
@@ -96,27 +104,27 @@ export function bookingsDigest(bookings, maxLines = 6) {
 
 // A booking that disappeared (cancelled / freed up). `regular` is the client's
 // name when the freed hours were a regular client's block.
-export function cancelledBooking(booking, facility = booking.facility, regular = null) {
+export function cancelledBooking(booking, facility = booking.facility, regular = null, when = null) {
   const whose = regular ? ` (was ${possessive(regular)} regular slot)` : '';
   return [
     `${HEAD}: Booking cancelled`,
-    `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)} is now FREE${whose}.`,
+    `${whereWhen(facility, booking, when)} is now FREE${whose}.`,
   ].join('\n');
 }
 
 // A booking whose hours changed.
-export function changedBooking(before, after, facility = after.facility) {
+export function changedBooking(before, after, facility = after.facility, when = null) {
   return [
     `${HEAD}: Booking changed`,
-    `${facility}, ${dayText(after.date)}: was ${rangesText(before.ranges)}, now ${rangesText(after.ranges)}.`,
+    `${facility}, ${when || dayText(after.date)}: was ${rangesText(before.ranges)}, now ${rangesText(after.ranges)}.`,
   ].join('\n');
 }
 
-// One compact line per alert that was held overnight (quiet hours). These are
-// added to the morning update instead of being sent in the night.
+// One compact line per alert for the morning update: held by quiet hours, or
+// for a date after tomorrow. Always with the date.
 export function overnightLine(type, booking, after = null) {
   const at = `${booking.facility}, ${dayText(booking.date)}`;
-  if (type === 'new' || type === 'digest') return `New: ${at}, ${rangesText(booking.ranges)}`;
+  if (type === 'new' || type === 'digest') return `Online booking: ${at}, ${rangesText(booking.ranges)}`;
   if (type === 'cancelled') return `Cancelled: ${at}, ${rangesText(booking.ranges)} (now free)`;
   if (type === 'changed') return `Changed: ${at}, now ${rangesText(after.ranges)}`;
   if (type === 'event') return `Event booked: ${at}, ${rangesText(booking.ranges)}`;
@@ -262,7 +270,7 @@ export function dailyUpdate(date, sections, { overnight = [], dataOk = true, not
   if (single && sections[0].sessions.length) lines.push(`Total booked: ${hrsText(total)}`);
   if (notes.length) lines.push('Notes:', ...notes);
   if (!dataOk) lines.push('(Ticqet could not be read - this list may be incomplete.)');
-  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (overnight.length) lines.push('New since yesterday:', ...overnight);
   return lines.join('\n');
 }
 
@@ -307,7 +315,7 @@ export function weeklyOverview(rangeText, sections, { overnight = [], dataOk = t
   }
   if (single && anything) lines.push(`Total: ${hrsText(grand)}`);
   if (!dataOk) lines.push('(Ticqet could not be read - this list may be incomplete.)');
-  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (overnight.length) lines.push('New since yesterday:', ...overnight);
   return lines.join('\n');
 }
 

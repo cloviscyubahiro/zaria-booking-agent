@@ -11,10 +11,15 @@ const booking = { ...bookingFromDoc({ id: 'x', seats: ['21', '22'] }, day), faci
 const PITCH_A = '5-a-side Pitch A';
 const PITCH_B = '5-a-side Pitch B';
 
-test('newBooking: facility, date and hours on one line (no names, no payment line)', () => {
-  const m = fmt.newBooking(booking, COURT);
-  assert.equal(m, 'ZARIA COURT: New booking\nMulti-Purpose Court, Tue 6 Oct, 9:00-11:00 PM (2 hrs)');
-  assert.equal(toEmail(m, { kind: 'new-booking' }).subject, 'New booking: Multi-Purpose Court, Tue 6 Oct, 9:00-11:00 PM (2 hrs)');
+test('newBooking: an online booking, with today or tomorrow in words', () => {
+  assert.equal(fmt.newBooking(booking, COURT, 'tomorrow'), 'ZARIA COURT: Online booking\nMulti-Purpose Court, tomorrow 9:00-11:00 PM (2 hrs)');
+  assert.equal(toEmail(fmt.newBooking(booking, COURT), { kind: 'new-booking' }).subject, 'Online booking: Multi-Purpose Court, Tue 6 Oct, 9:00-11:00 PM (2 hrs)');
+  assert.match(fmt.cancelledBooking(booking, COURT, 'Oxygen 250', 'today'), /\nMulti-Purpose Court, today 9:00-11:00 PM \(2 hrs\) is now FREE \(was Oxygen 250's regular slot\)\.$/);
+  const later = { ...bookingFromDoc({ id: 'x', seats: ['20', '21'] }, day), facility: COURT };
+  assert.equal(fmt.changedBooking(booking, later, COURT, 'tomorrow'), 'ZARIA COURT: Booking changed\nMulti-Purpose Court, tomorrow: was 9:00-11:00 PM (2 hrs), now 8:00-10:00 PM (2 hrs).');
+  assert.equal(fmt.overnightLine('new', booking), 'Online booking: Multi-Purpose Court, Tue 6 Oct, 9:00-11:00 PM (2 hrs)');
+  assert.match(fmt.dailyUpdate(day, [{ name: COURT, sessions: [] }], { overnight: ['Online booking: x'] }), /\nNew since yesterday:\nOnline booking: x$/);
+  assert.match(fmt.weeklyOverview('Mon 5 Oct - Sun 11 Oct', [{ name: COURT, days: [] }], { overnight: ['Online booking: x'] }), /\nNew since yesterday:\nOnline booking: x$/);
 });
 
 test('reminders: first one says when to be ready, last one says players are arriving', () => {
