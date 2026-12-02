@@ -48,6 +48,15 @@ export function saveDeferred(list) {
   writeJson('deferred.json', list);
 }
 
+// --- new bookings waiting to be confirmed (on Ticqet for confirmMinutes) ---
+// id -> { facilityId, label, slots, since, created }
+export function loadHeld() {
+  return readJson('held.json', {});
+}
+export function saveHeld(held) {
+  writeJson('held.json', held);
+}
+
 // --- one-off jobs already done (morning update, digests, renewals, counters) ---
 export function loadJobMarks() {
   return readJson('jobs.json', {});

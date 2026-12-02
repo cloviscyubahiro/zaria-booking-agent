@@ -351,9 +351,13 @@ test('preview, then email: welcome, new booking, nothing twice, reminders, Ticqe
   assert.match(welcome.htmlBody, /#093254/);
   g.clearSent();
 
-  // A new online booking reaches the team (not the admin) at the next check.
+  // A new online booking reaches the team (not the admin) once it has stayed
+  // on Ticqet for 5 minutes: not at the check right after it was made.
   g.ticqet.add('Friday 09 October 2026', 'new1', ['10', '11'], '2026-10-07T08:12:30.5Z');
   g.at('2026-10-07T08:15:00Z');
+  await g.run('runAgent');
+  assert.equal(g.sent.length, 0, 'made 2.5 minutes ago: not announced yet');
+  g.at('2026-10-07T08:20:00Z');
   await g.run('runAgent');
   assert.deepEqual(to(g.sent), ['alex@gmail.com', 'jimmy@zaria.rw']);
   assert.equal(g.sent[0].subject, 'New booking: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM (2 hrs)');
@@ -361,17 +365,25 @@ test('preview, then email: welcome, new booking, nothing twice, reminders, Ticqe
   assert.deepEqual(last.slice(1, 9), ['New booking', 'Multi-Purpose Court', 'Fri 9 Oct 2026', '10:00 AM-12:00 PM', 2, '', '2026-10-07 10:12', 'new1']);
   g.clearSent();
 
-  // ... and one on a pitch says so.
-  g.ticqet.add('Friday 16 October 2026', 'p1', ['16', '17'], '2026-10-07T08:16:00Z', PITCH_B);
-  g.at('2026-10-07T08:20:00Z');
+  // ... and one on a pitch says so. A hold gone within 5 minutes is never emailed.
+  g.ticqet.add('Friday 16 October 2026', 'p1', ['16', '17'], '2026-10-07T08:21:00Z', PITCH_B);
+  g.ticqet.add('Friday 16 October 2026', 'flash', ['10', '11'], '2026-10-07T08:22:00Z', PITCH_B);
+  g.at('2026-10-07T08:25:00Z');
+  await g.run('runAgent');
+  assert.equal(g.sent.length, 0);
+  g.ticqet.remove('Friday 16 October 2026', 'flash', PITCH_B);
+  g.at('2026-10-07T08:30:00Z');
   await g.run('runAgent');
   assert.equal(g.sent[0].subject, 'New booking: 5-a-side Pitch B, Fri 16 Oct, 4:00-6:00 PM (2 hrs)');
+  assert.ok(g.sent.every((m) => !/10:00 AM/.test(m.subject)), 'the hold that disappeared is never emailed');
+  const gone = g.sheet('Bookings Log').rows().find((r) => r[8] === 'flash');
+  assert.deepEqual(gone.slice(1, 9), ['Gone before it was confirmed - nobody told', '5-a-side Pitch B', 'Fri 16 Oct 2026', '10:00 AM-12:00 PM', 2, '', '2026-10-07 10:22', 'flash']);
   g.clearSent();
 
   // The next checks remember what was already sent.
-  g.at('2026-10-07T08:25:00Z');
+  g.at('2026-10-07T08:35:00Z');
   await g.run('runAgent');
-  g.at('2026-10-07T08:30:00Z');
+  g.at('2026-10-07T08:40:00Z');
   await g.run('runAgent');
   assert.equal(g.sent.length, 0, 'nothing twice');
 

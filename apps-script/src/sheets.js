@@ -62,6 +62,7 @@ const WHAT = {
   added: 'New booking',
   removed: 'Cancelled / freed',
   changed: 'Hours changed',
+  'gone-unconfirmed': 'Gone before it was confirmed - nobody told',
 };
 
 const hoursText = (slots) => rangesText(slotsToRanges(slots)).replace(/ \(\d+ hrs?\)$/, '');
@@ -88,7 +89,7 @@ export function appendBookingLog(ss, entries, createTimes, cfg = null) {
     const day = dayFromLabel(e.date);
     const slots = e.event === 'changed' ? e.to : e.slots || [];
     const time = e.event === 'changed' ? `was ${hoursText(e.from)}, now ${hoursText(e.to)}` : hoursText(slots);
-    const created = createTimes.get(e.id);
+    const created = e.created || createTimes.get(e.id); // a hold that is gone is no longer on Ticqet
     const facility = e.facility || (cfg ? cfg.settings.court.name : '');
     const isEvent = eventHours > 0 && new Set(slots.map(Number)).size >= eventHours;
     const regular = isEvent ? '' : e.regular || (cfg && day ? matchRegular({ slots: slots.map(Number) }, cfg.regulars, day, facility, cfg.changes || []) : null);

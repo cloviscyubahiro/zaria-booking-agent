@@ -61,6 +61,14 @@ export function saveDeferred(list) {
   props.set('deferred', list);
 }
 
+// --- new bookings waiting to be confirmed (id -> { facilityId, label, slots, since, created }) ---
+export function loadHeld() {
+  return props.get('held', {});
+}
+export function saveHeld(held) {
+  props.set('held', held);
+}
+
 // --- one-off jobs done and daily counters ---
 export function loadJobMarks() {
   return props.get('jobs', {});

@@ -1008,3 +1008,110 @@ test('a regular slot the admin was told is open, then booked for exactly its hou
   assert.match(check[0].text, /Ticqet booking in MTN's usual slot, Tue 6 Oct 5:00-7:00 PM \(2 hrs\)\.\nIf Zaria blocked it for MTN, ignore this\. If not, it may be double-booked\./);
   assert.equal(phone.kind('new-booking').length, 0, 'not a team alert');
 });
+
+// ---------- the 5-minute wait before a new booking is announced ----------
+
+test('a new booking is emailed only after it has stayed on Ticqet for 5 minutes', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'b1', seats: ['10', '11'] });
+  await engine.tick();
+  clock.addMinutes(4);
+  await engine.tick();
+  assert.equal(phone.sent.length, 0, 'held: not announced yet');
+  assert.deepEqual(engine.bookingsOn({ ticqetEventId: COURT }, { label: WED7 }), [], 'in no message while held');
+  clock.addMinutes(1);
+  await engine.tick();
+  assert.deepEqual(to(phone.kind('new-booking')), [TEAM1, ATTENDANT, TEAM3].sort());
+  assert.deepEqual(engine.bookingsOn({ ticqetEventId: COURT }, { label: WED7 }).map((b) => b.id), ['b1']);
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 3, 'once');
+});
+
+test('a hold that disappears within the wait is never mentioned, and is logged', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'b1', seats: ['10', '11'] });
+  await engine.tick();
+  clock.addMinutes(3);
+  ticqet.remove(WED7, 'b1');
+  await engine.tick();
+  clock.addMinutes(10);
+  await engine.tick();
+  assert.equal(phone.sent.length, 0, 'no "new booking", no "cancelled"');
+  const gone = readLog().filter((e) => e.event === 'gone-unconfirmed');
+  assert.deepEqual(gone.map((e) => [e.id, e.facility, e.date, e.slots.join()]), [['b1', 'Multi-Purpose Court', WED7, '10,11']]);
+});
+
+test("the wait counts from Ticqet's creation time when it is known", async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  const ago = (m) => new Date(clock.now().getTime() - m * 60000).toISOString();
+  ticqet.createTimes = new Map([['old', ago(6)], ['young', ago(2)]]);
+  ticqet.add(WED7, { id: 'old', seats: ['10', '11'] });
+  ticqet.add(THU8, { id: 'young', seats: ['10', '11'] });
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 3, "'old' has been on Ticqet for 6 minutes: announced at once");
+  assert.match(phone.kind('new-booking')[0].text, /Wed 7 Oct/);
+  clock.addMinutes(2);
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 3, "'young' is 4 minutes old");
+  clock.addMinutes(1);
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 6, "'young' is announced 5 minutes after Ticqet created it");
+  assert.match(phone.kind('new-booking')[5].text, /Thu 8 Oct/);
+});
+
+test('a re-issued record (new id, same hours) is not held and is not news', async () => {
+  // Passes before the wait exists too: it guards that the wait never holds a re-issue.
+  const { ticqet, phone, engine } = setup({ settings: { confirmMinutes: 5 } });
+  ticqet.set(WED7, [{ id: 'b1', seats: ['10', '11'] }]);
+  await engine.tick();
+  ticqet.set(WED7, [{ id: 'b2', seats: ['10', '11'] }]);
+  await engine.tick();
+  assert.equal(phone.sent.length, 0);
+  assert.deepEqual(engine.bookingsOn({ ticqetEventId: COURT }, { label: WED7 }).map((b) => b.id), ['b2'], 'kept at once');
+});
+
+test('held bookings survive a restart and keep their first-seen time', async () => {
+  const { clock, ticqet, phone, engine, make } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'b1', seats: ['10', '11'] });
+  await engine.tick();
+  clock.addMinutes(3);
+  const restarted = make();
+  await restarted.tick();
+  assert.equal(phone.sent.length, 0, 'seen 3 minutes ago');
+  clock.addMinutes(2);
+  await restarted.tick();
+  assert.equal(phone.kind('new-booking').length, 3);
+});
+
+test('an Ignore row added while a booking is held catches it', async () => {
+  const { clock, ticqet, phone, engine, cfg } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'b1', seats: ['10', '11'] });
+  await engine.tick();
+  cfg.changes = cleanChanges([{ row: 5, date: '2026-10-07', facility: 'Multi-Purpose Court', newTime: '10:00-12:00', reason: 'Ignore - booked by mistake' }],
+    { regulars: cfg.regulars, facilities: cfg.settings.facilities });
+  clock.addMinutes(5);
+  await engine.tick();
+  assert.equal(phone.sent.length, 0);
+  assert.ok(readLog().some((e) => e.id === 'b1' && e.ignored), 'logged as ignored');
+});
+
+test('a held booking re-written by Ticqet during the wait is announced once', async () => {
+  const { clock, ticqet, phone, engine } = setup({ settings: { confirmMinutes: 5 } });
+  await engine.tick();
+  ticqet.add(WED7, { id: 'b1', seats: ['10', '11'] });
+  await engine.tick();
+  clock.addMinutes(3);
+  ticqet.set(WED7, [{ id: 'b2', seats: ['10', '11'] }]); // Ticqet deleted and re-created it
+  await engine.tick();
+  assert.equal(phone.sent.length, 0);
+  clock.addMinutes(2);
+  await engine.tick();
+  assert.equal(phone.kind('new-booking').length, 3, 'once, 5 minutes after the first record');
+  assert.deepEqual(engine.bookingsOn({ ticqetEventId: COURT }, { label: WED7 }).map((b) => b.id), ['b2']);
+  assert.ok(!readLog().some((e) => e.event === 'gone-unconfirmed'), 'not logged as gone');
+});

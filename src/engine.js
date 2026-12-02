@@ -59,6 +59,7 @@ const FREE_SLOT_DAYS = 7; // the free slots email covers today and the next 6 da
 const dateOf = (d) => ({ y: d.y, m: d.m, d: d.d, label: d.label });
 const sameDay = (a, b) => a.y === b.y && a.m === b.m && a.d === b.d;
 const sameClient = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+const sameSlots = (a, b) => String([...a].sort((x, y) => x - y)) === String([...b].sort((x, y) => x - y));
 
 // State saved before the agent watched several facilities belongs to the one
 // court it watched then: date-keyed snapshots, "rem|date|hour|min" reminder
@@ -110,6 +111,7 @@ export class Engine {
     this.reminders = upgradeReminders(store.loadReminders(), legacyId); // reminder keys already sent
     this.deferred = store.loadDeferred(); // alerts held during quiet hours
     this.jobs = upgradeJobs(store.loadJobMarks(), legacyId); // one-off jobs done + daily counters
+    this.held = store.loadHeld() || {}; // new bookings waiting to be confirmed: id -> { facilityId, label, slots, since, created }
 
     this.pending = new Map(); // "facilityId|label" -> { fp, since }: changes waiting to settle
     this.watchedKey = '';
@@ -203,8 +205,10 @@ export class Engine {
       const f = this.facilities.find((x) => sameName(x.name, c.facility));
       if (!f || this.jobs[this.ignoreKey(c, f)]) continue;
       const d = dayFromIso(c.date);
-      const list = this.bookingsOn(f, { label: ticqetLabel(d.y, d.m, d.d) });
-      if (list === undefined) continue; // not read yet (or not in the watched days)
+      const label = ticqetLabel(d.y, d.m, d.d);
+      const seen = this.bookingsOn(f, { label });
+      if (seen === undefined) continue; // not read yet (or not in the watched days)
+      const list = [...seen, ...this.heldOn(f, label)]; // a mistake still waiting to be confirmed counts too
       const ids = list.filter((b) => b.slots.length && b.slots.every((h) => h >= c.startHour && h < c.endHour)).map((b) => b.id);
       this.jobs[this.ignoreKey(c, f)] = { at: this.stamp(), ids };
       dirty = true;
@@ -319,6 +323,7 @@ export class Engine {
     // Keep the watched dates in step with the calendar (rolls over at midnight)
     // and the watched facilities in step with the settings.
     const key = `${ids.join(',')}|${labels.join('|')}`;
+    let heldDirty = false;
     if (key !== this.watchedKey) {
       this.watchedKey = key;
       this.watchedLabels = labels;
@@ -336,6 +341,12 @@ export class Engine {
         const [fid, label] = k.split('|');
         if (!keepIds.has(fid) || !keepLabels.has(label)) this.pending.delete(k);
       }
+      for (const [id, h] of Object.entries(this.held)) {
+        if (!keepIds.has(h.facilityId) || !keepLabels.has(h.label)) {
+          delete this.held[id];
+          heldDirty = true;
+        }
+      }
       store.saveSnapshot(this.snapshot);
     }
 
@@ -344,6 +355,9 @@ export class Engine {
     this.pinIgnored();
 
     const settleMs = (this.settings.watch.settleSeconds ?? 60) * 1000;
+    // A new booking is announced only once it has been on Ticqet this long
+    // (from Ticqet's creation time if known, else from when it was first seen).
+    const confirmMs = Number(this.settings.confirmMinutes ?? 5) * 60000;
     const nowMs = this.nowMs();
     const events = [];
     let dirty = false;
@@ -372,6 +386,10 @@ export class Engine {
           continue;
         }
 
+        // Held bookings no longer on Ticqet: looked at before the "nothing
+        // changed" short-cut, because the snapshot never had them.
+        if (this.dropVanishedHolds(f, day.label, current, known)) heldDirty = true;
+
         const fpNow = fingerprint(current);
         if (fpNow === fingerprint(known)) {
           this.pending.delete(pkey);
@@ -394,15 +412,34 @@ export class Engine {
           log.info(`[engine] ${f.name}, ${day.label}: record re-issued (${r.before.id} -> ${r.after.id}) with the same hours - not alerted`);
           this.carryIgnore(f, date, r.before.id, r.after.id);
         }
-        for (const b of added) events.push({ type: 'added', booking: tag(b) });
+        // New bookings younger than the wait are held: not in the snapshot (so
+        // in no message) and not announced. The next run looks at them again.
+        const holding = new Set();
+        for (const b of added) {
+          const prev = this.held[b.id];
+          const since = prev ? prev.since : this.createdMs(b.id) ?? nowMs;
+          if (confirmMs > 0 && nowMs - since < confirmMs) {
+            const created = prev ? prev.created : (this.source.createTimes && this.source.createTimes.get(b.id)) || null;
+            this.held[b.id] = { facilityId: fid, label: day.label, slots: b.slots, since, created };
+            holding.add(b.id);
+            heldDirty = true;
+            continue;
+          }
+          if (prev) {
+            delete this.held[b.id];
+            heldDirty = true;
+          }
+          events.push({ type: 'added', booking: tag(b) });
+        }
         for (const b of removed) events.push({ type: 'removed', booking: tag(b) });
         for (const c of diff.changed) events.push({ type: 'changed', before: tag(c.before), after: tag(c.after) });
-        seen[day.label] = current;
+        seen[day.label] = holding.size ? current.filter((b) => !holding.has(b.id)) : current;
         dirty = true;
       }
     }
 
     if (dirty) store.saveSnapshot(this.snapshot);
+    if (heldDirty) store.saveHeld(this.held);
     this.pinIgnored(); // rows for dates read for the first time just now
     if (events.length) await this.dispatch(events);
     await this.maybeWelcome();
@@ -550,6 +587,45 @@ export class Engine {
     const cur = this.minuteOfDay(n);
     const lead = Math.max(0, ...this.settings.attendantReminderMinutes);
     return first.startHour * 60 - cur < lead && first.endHour * 60 > cur;
+  }
+
+  // When Ticqet created a record (ms since 1970), if the source knows it.
+  createdMs(id) {
+    const t = this.source.createTimes && this.source.createTimes.get(id);
+    const ms = t ? Date.parse(t) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  // Held bookings of one facility and date, as { id, slots }.
+  heldOn(f, label) {
+    return Object.entries(this.held)
+      .filter(([, h]) => h.facilityId === f.ticqetEventId && h.label === label)
+      .map(([id, h]) => ({ id, slots: h.slots }));
+  }
+
+  // Held bookings of one facility and date that are no longer on Ticqet.
+  // Re-written by Ticqet (a new record with the same hours): the wait carries
+  // over to the new record. Gone: an unpaid hold that lapsed - logged, nobody
+  // is told. Returns true if the held list changed.
+  dropVanishedHolds(f, label, current, known) {
+    const fid = f.ticqetEventId;
+    const onTicqet = new Set(current.map((b) => b.id));
+    const knownIds = new Set(known.map((b) => b.id));
+    let changed = false;
+    for (const [id, h] of Object.entries(this.held)) {
+      if (h.facilityId !== fid || h.label !== label || onTicqet.has(id)) continue;
+      delete this.held[id];
+      changed = true;
+      const twin = current.find((b) => !knownIds.has(b.id) && !this.held[b.id] && sameSlots(b.slots, h.slots));
+      if (twin) {
+        this.held[twin.id] = { ...h };
+        log.info(`[engine] ${f.name}, ${label}: held record re-issued (${id} -> ${twin.id}) - still waiting to be confirmed`);
+        continue;
+      }
+      store.appendBookingLog({ event: 'gone-unconfirmed', at: this.stamp(), facility: f.name, facilityId: fid, date: label, id, slots: h.slots, created: h.created || null });
+      log.info(`[engine] ${f.name}, ${label}: ${id} was gone before it was confirmed - nobody told`);
+    }
+    return changed;
   }
 
   // A booking for today whose hours have entirely passed.
