@@ -9,6 +9,7 @@ import { HEAD } from './formatter.js';
 const LIST_KINDS = new Set([
   'daily', 'weekly', 'overnight', 'bookings-digest', 'admin-overnight', 'admin-notes',
   'regular-slot-check', 'welcome', 'test', 'config-error', 'carfree', 'facilities-added', 'free-slots',
+  'whats-new',
 ]);
 
 const NAVY = '#093254'; // Zaria Court navy, as on the setup workbook headers

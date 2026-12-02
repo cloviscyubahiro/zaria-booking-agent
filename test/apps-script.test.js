@@ -615,8 +615,9 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
     ['Already on Ticqet', '5-a-side Pitch B', '6:00-8:00 PM', ''],
   ]);
 
-  // The emails: everyone hears the pitches are now covered; the team and the
-  // admin get tomorrow's event with the team to call. Nothing else.
+  // The emails: everyone hears the pitches are now covered and what changed in
+  // the emails; the team and the admin get tomorrow's event with the team to
+  // call. Nothing else.
   assert.deepEqual(to(g.sent.filter((m) => m.subject === 'Now also watching 5-a-side Pitch A and 5-a-side Pitch B')), EVERYONE);
   const event = g.sent.filter((m) => /^Event tomorrow/.test(m.subject));
   assert.deepEqual(to(event), ['alex@gmail.com', 'clovis@gmail.com', 'jimmy@zaria.rw']);
@@ -628,7 +629,8 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
   assert.deepEqual(to(today), ['alex@gmail.com', 'jimmy@zaria.rw']);
   assert.equal(today[0].subject, 'Event today, Sat 10 Oct: Multi-Purpose Court is booked 7:00 AM-12:00 AM for an event or setup');
   assert.match(today[0].body, /It has started - please make sure it is open\./);
-  assert.equal(g.sent.length, 8);
+  assert.deepEqual(to(g.sent.filter((m) => m.subject === 'Booking emails have changed')), EVERYONE);
+  assert.equal(g.sent.length, 11);
   assert.equal(g.sheet('Schedule Changes').get(5, 7), 'OK: LOCAL CHAMPIONS play 12:00-2:00 PM instead of 8:00-10:00 AM, at 5-a-side Pitch A and 5-a-side Pitch B. Not emailed (tick Email everyone to send it).');
   g.clearSent();
 

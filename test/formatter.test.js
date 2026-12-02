@@ -229,3 +229,24 @@ test('lastMinute names a regular team', () => {
   assert.equal(fmt.lastMinute({ startHour: 15, endHour: 17, client: null }, COURT, 50).split('\n')[1],
     'Multi-Purpose Court, today 3:00-5:00 PM, just booked on Ticqet.');
 });
+
+test('whatsNew: the text, and its variants', () => {
+  assert.equal(fmt.whatsNew({ confirmMinutes: 5, instantAlertDays: 2, reminderMinutes: [60], adminName: 'Clovis' }), [
+    'ZARIA COURT: Booking emails have changed',
+    'A new booking is now emailed only after it has stayed on Ticqet for 5 minutes, so you will no longer get "new booking" and then "cancelled".',
+    'Only bookings for today and tomorrow are emailed straight away; later ones are in the morning update.',
+    'Regular teams are named in the daily update and the reminders, and attendants get one reminder, 60 minutes before.',
+    'The free slots email is now a timetable.',
+    'Tell Clovis if anything looks wrong.',
+  ].join('\n'));
+  const noWait = fmt.whatsNew({ confirmMinutes: 0, instantAlertDays: 2, reminderMinutes: [60], adminName: 'Clovis' });
+  assert.doesNotMatch(noWait, /stayed on Ticqet/);
+  assert.match(noWait, /^ZARIA COURT: Booking emails have changed\nOnly bookings for today and tomorrow/);
+  assert.match(fmt.whatsNew({ confirmMinutes: 5, instantAlertDays: 1, reminderMinutes: [60], adminName: 'Clovis' }),
+    /\nOnly bookings for today are emailed straight away; later ones are in the morning update\.\n/);
+  assert.match(fmt.whatsNew({ confirmMinutes: 5, instantAlertDays: 4, reminderMinutes: [60], adminName: 'Clovis' }),
+    /\nOnly bookings for the next 4 days are emailed straight away; later ones are in the morning update\.\n/);
+  assert.match(fmt.whatsNew({ confirmMinutes: 5, instantAlertDays: 2, reminderMinutes: [60, 15], adminName: 'Clovis' }),
+    /, and attendants get reminders 60 and 15 minutes before\.\n/);
+  assert.equal(toEmail(fmt.whatsNew({ adminName: 'Clovis' }), { kind: 'whats-new' }).subject, 'Booking emails have changed');
+});

@@ -59,6 +59,8 @@ const MORNING_DATA_WAIT_MIN = 15; // wait this long for fresh Ticqet data before
 const UMUGANDA_NOTICE_DAYS = 3; // the admin hears about sessions during Umuganda up to 3 days before
 const CAR_FREE_NOTICE_DAYS = 3; // ... and during a car-free day
 const FREE_SLOT_DAYS = 7; // the free slots email covers today and the next 6 days
+// The one-time "what changed in the emails" message of this version.
+const WHATS_NEW_KEY = 'whatsnew|2026-12';
 
 const dateOf = (d) => ({ y: d.y, m: d.m, d: d.d, label: d.label });
 const sameDay = (a, b) => a.y === b.y && a.m === b.m && a.d === b.d;
@@ -114,7 +116,11 @@ export class Engine {
     this.snapshot = upgradeSnapshot(store.loadSnapshot(), legacyId); // bookings seen: { days: { facilityId: { label: [booking] } } }
     this.reminders = upgradeReminders(store.loadReminders(), legacyId); // reminder keys already sent
     this.deferred = store.loadDeferred(); // alerts held during quiet hours
-    this.jobs = upgradeJobs(store.loadJobMarks(), legacyId); // one-off jobs done + daily counters
+    const jobs = store.loadJobMarks();
+    this.jobs = upgradeJobs(jobs, legacyId); // one-off jobs done + daily counters
+    // A new install starts with these emails: it gets the welcome, not the
+    // "what changed" email. The mark is saved with the first job save.
+    if (!jobs || !Object.keys(jobs).length) this.jobs[WHATS_NEW_KEY] = this.stamp();
     this.held = store.loadHeld() || {}; // new bookings waiting to be confirmed: id -> { facilityId, label, slots, since, created }
 
     this.pending = new Map(); // "facilityId|label" -> { fp, since }: changes waiting to settle
@@ -448,6 +454,7 @@ export class Engine {
     if (events.length) await this.dispatch(events);
     await this.maybeWelcome();
     await this.maybeAnnounceFacilities();
+    await this.maybeWhatsNew();
   }
 
   // Decide who hears about a batch of changes, and how.
@@ -1309,6 +1316,24 @@ export class Engine {
       channelName: channelName(channel),
       facilities: this.facilities.map((f) => f.name),
       dailyTime: clockLabelMinutes(hhmmToMinutes(this.settings.dailyUpdateTime)),
+      adminName: adminName(this.cfg),
+    }), everyone);
+  }
+
+  // Once, to everyone: what changed in the emails with this version. Outside
+  // quiet hours, once Ticqet has been read.
+  async maybeWhatsNew() {
+    if (this.jobs[WHATS_NEW_KEY]) return;
+    if (this.inQuietHours()) return;
+    if (!this.dayKnown(this.facilities[0], this.today())) return;
+    const everyone = recipients(this.cfg, 'everyone');
+    if (!everyone.length) return;
+    this.jobs[WHATS_NEW_KEY] = this.stamp();
+    this.saveJobs();
+    await this.send('whats-new', fmt.whatsNew({
+      confirmMinutes: this.settings.confirmMinutes,
+      instantAlertDays: this.settings.instantAlertDays,
+      reminderMinutes: this.settings.attendantReminderMinutes,
       adminName: adminName(this.cfg),
     }), everyone);
   }

@@ -1336,3 +1336,33 @@ test('admin items saved by the previous version appear under Overnight:', async 
   assert.match(phone.kind('admin-notes')[0].text, /^ZARIA COURT: Admin notes\nOvernight:\n7 bookings disappeared at once\./);
   assert.equal(phone.kind('admin-overnight').length, 0);
 });
+
+// ---------- the "what changed" email, once ----------
+
+test('the what-changed email goes to everyone once, outside quiet hours, after Ticqet has been read', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zaria-engine-'));
+  fs.writeFileSync(path.join(dir, 'jobs.json'), JSON.stringify({ 'welcome|preview': '2026-10-01T08:00:00Z' }));
+  const { clock, phone, engine, make } = setup({ at: '2026-10-06T23:30:00Z', dir });
+  await engine.tick();
+  assert.equal(phone.kind('whats-new').length, 0, 'quiet hours');
+  clock.set('2026-10-07T06:05:00Z');
+  await engine.tick();
+  const news = phone.kind('whats-new');
+  assert.deepEqual(to(news), [TEAM1, ATTENDANT, TEAM3, ADMIN].sort());
+  assert.match(news[0].text, /^ZARIA COURT: Booking emails have changed\n/);
+  assert.match(news[0].text, /\nTell Clovis if anything looks wrong\.$/);
+  clock.set('2026-10-07T06:10:00Z');
+  await engine.tick();
+  await make().tick();
+  assert.equal(phone.kind('whats-new').length, 4, 'once, also after a restart');
+});
+
+test('a new install gets the welcome, not the what-changed email', async () => {
+  const { clock, phone, engine, make } = setup({ settings: { sendWelcome: true } });
+  await engine.tick();
+  assert.equal(phone.kind('welcome').length, 4);
+  assert.equal(phone.kind('whats-new').length, 0);
+  clock.addMinutes(5);
+  await make().tick();
+  assert.equal(phone.kind('whats-new').length, 0, 'not after a restart either');
+});

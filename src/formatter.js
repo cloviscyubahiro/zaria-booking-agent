@@ -554,6 +554,23 @@ export function welcome({ channelName, facilities, courtName, dailyTime, adminNa
   ].join('\n');
 }
 
+// Once, to everyone, when this version starts: what changed in the emails.
+export function whatsNew({ confirmMinutes = 5, instantAlertDays = 2, reminderMinutes = [60], adminName = 'the admin' } = {}) {
+  const lines = [`${HEAD}: Booking emails have changed`];
+  if (confirmMinutes > 0) {
+    lines.push(`A new booking is now emailed only after it has stayed on Ticqet for ${confirmMinutes} ${plural(confirmMinutes, 'minute', 'minutes')}, so you will no longer get "new booking" and then "cancelled".`);
+  }
+  const which = instantAlertDays <= 1 ? 'today' : instantAlertDays === 2 ? 'today and tomorrow' : `the next ${instantAlertDays} days`;
+  lines.push(`Only bookings for ${which} are emailed straight away; later ones are in the morning update.`);
+  const mins = [...reminderMinutes];
+  if (!mins.length) lines.push('Regular teams are named in the daily update.');
+  else if (mins.length === 1) lines.push(`Regular teams are named in the daily update and the reminders, and attendants get one reminder, ${mins[0]} minutes before.`);
+  else lines.push(`Regular teams are named in the daily update and the reminders, and attendants get reminders ${joinNames(mins.map(String))} minutes before.`);
+  lines.push('The free slots email is now a timetable.');
+  lines.push(`Tell ${adminName} if anything looks wrong.`);
+  return lines.join('\n');
+}
+
 // Sent once to everyone when facilities are added to an agent already running.
 export function facilitiesAdded(names) {
   const list = joinNames(names);
