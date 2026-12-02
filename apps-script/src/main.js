@@ -28,7 +28,7 @@ import { log, recent } from './logger.js';
 // Filled in at build time from the local config: regular clients, contact
 // names, roles and ticks (never phone numbers), and schedule changes. Used
 // only to pre-fill new tabs, and the rows of facilities that have none yet.
-const PREFILL = typeof __ZARIA_DEFAULTS__ !== 'undefined' ? __ZARIA_DEFAULTS__ : { regulars: [], contacts: [], changes: [], regularFixes: [] };
+const PREFILL = typeof __ZARIA_DEFAULTS__ !== 'undefined' ? __ZARIA_DEFAULTS__ : { regulars: [], contacts: [], changes: [], regularFixes: [], weeklyReportTo: '' };
 
 // Here the agent runs every 5 minutes instead of continuously, so it alerts on
 // the first sighting of a change (no settle wait), lets reminders go out up to

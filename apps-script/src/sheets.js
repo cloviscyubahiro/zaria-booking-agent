@@ -180,6 +180,12 @@ const SETTING_ROWS_ADDED = [
   ['Umuganda (last Saturday of the month)', (s) => (s.umuganda ? `${s.umuganda.start}-${s.umuganda.end}` : ''), 'Shown in the daily update. The admin hears 3 days before about sessions booked during Umuganda. Empty = off.'],
   ['Car-free day hours', (s) => (s.carFreeDay ? `${s.carFreeDay.start}-${s.carFreeDay.end}` : '07:00-10:00'), 'Its date changes, so add each car-free day on the Schedule Changes tab (Date, and Car-free day as the message). Shown in the daily update; the admin hears up to 3 days before about sessions booked during it.'],
   ['Free slots: opening hours', (s) => (s.openingHours ? `${s.openingHours.start}-${s.openingHours.end}` : '08:00-23:00'), 'The hours the facilities can be booked. Each morning, the people ticked in the Free slots column (Contacts tab) get the free hours between these times, for 7 days. 00:00 = midnight.'],
+  ['Announce a new booking after (minutes)', (s) => String(s.confirmMinutes ?? 5), 'A new booking is emailed only after it has stayed on Ticqet this long. If it disappears first (an unpaid hold), nobody is told. 0 = straight away.'],
+  ['Email bookings straight away for the next (days)', (s) => String(s.instantAlertDays ?? 2), "2 = today and tomorrow. Bookings further ahead are listed in the next morning's update."],
+  // The address comes from the build (local config), never from the code.
+  ['Weekly report to', (s, p = {}) => (s.weeklyReportTo || []).join(', ') || p.weeklyReportTo || '', 'Who gets the Monday report of the regular teams who played, for invoicing. Several addresses: separate them with commas. Empty = no report.'],
+  ['Weekly report day', (s) => s.weeklyReportDay || 'Monday', 'The report covers the 7 days before this day.'],
+  ['Weekly report time', (s) => s.weeklyReportTime || '08:00', '24-hour time, like 08:00.'],
 ];
 
 const BUILDERS = {
@@ -263,7 +269,7 @@ const BUILDERS = {
       ['Max separate alerts', String(s.maxAlertsAtOnce), 'More new bookings at once than this become one summary email.'],
       ['Max messages per day', String(s.maxMessagesPerDay), 'Safety limit. A free Google account can email at most 100 people a day.'],
       ['Send welcome message', s.sendWelcome ? 'Yes' : 'No', 'One welcome email to everyone when Channel changes.'],
-      ...SETTING_ROWS_ADDED.map(([label, value, what]) => [label, value(s), what]),
+      ...SETTING_ROWS_ADDED.map(([label, value, what]) => [label, value(s, defaults), what]),
     ];
     sh.getRange(4, 2, rows.length, 1).setNumberFormat('@');
     sh.getRange(4, 1, rows.length, 3).setValues(rows);
@@ -412,7 +418,7 @@ export function upgradeFacilities(ss, known) {
 }
 
 // Add the settings rows newer versions read, with their default values.
-export function upgradeSettings(ss, settings) {
+export function upgradeSettings(ss, settings, prefill = {}) {
   const sh = ss.getSheetByName(TABS.settings);
   if (!sh) return [];
   const values = sh.getDataRange().getValues();
@@ -421,7 +427,7 @@ export function upgradeSettings(ss, settings) {
   const missing = SETTING_ROWS_ADDED.filter(([label]) => !labels.some((l) => l.startsWith(norm(label).split(/[:(]/)[0].trim())));
   if (!missing.length) return [];
   const at = sh.getLastRow() + 1;
-  const rows = missing.map(([label, value, what]) => [label, value(settings), what]);
+  const rows = missing.map(([label, value, what]) => [label, value(settings, prefill), what]);
   sh.getRange(at, 2, rows.length, 1).setNumberFormat('@');
   sh.getRange(at, 1, rows.length, 3).setValues(rows);
   sh.getRange(at, 3, rows.length, 1).setWrap(true).setFontColor(GREY);
@@ -637,7 +643,7 @@ export function upgradeSheet(ss, { settings, prefill, props }) {
   step('Contacts', () => (upgradeContacts(ss, settings) ? 'Contacts: reminders now have one column each' : []));
   step('Contacts (free slots)', () => upgradeContactsFreeSlots(ss, prefill.contacts || []));
   step('Facilities', () => upgradeFacilities(ss, known));
-  step('Settings', () => upgradeSettings(ss, settings));
+  step('Settings', () => upgradeSettings(ss, settings, prefill));
   step('Bookings Log', () => upgradeBookingsLog(ss, settings.court.name));
   step('Regular Clients', () => prefillRegulars(ss, prefill.regulars || [], props, known));
   step('Regular Clients (timetable changes)', () => applyRegularFixes(ss, prefill.regularFixes || [], props, known));

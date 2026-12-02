@@ -95,6 +95,12 @@ const SETTINGS_ROWS = [
   ['umuganda', (v, s) => { s.umuganda = toSpan(v); }],
   ['car-free day', (v, s) => { s.carFreeDay = toSpan(v); }],
   ['free slots', (v, s) => { s.openingHours = toSpan(v); }],
+  // Empty cells keep the defaults; anything else is checked by withDefaults.
+  ['announce a new booking after', (v, s) => { if (str(v)) s.confirmMinutes = Number(str(v)); }],
+  ['email bookings straight away', (v, s) => { if (str(v)) s.instantAlertDays = Number(str(v)); }],
+  ['weekly report to', (v, s) => { s.weeklyReportTo = str(v); }],
+  ['weekly report day', (v, s) => { if (str(v)) s.weeklyReportDay = weekday(v) || str(v); }],
+  ['weekly report time', (v, s) => { if (str(v)) s.weeklyReportTime = toHHMM(v) || str(v); }],
 ];
 
 // "08:00-11:00" -> { start: '08:00', end: '11:00' }; empty or "No" -> null.

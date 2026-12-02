@@ -68,7 +68,9 @@ export function localDefaults(dir = path.join(root, 'config')) {
   }));
   // Timetable changes the agent makes to the Regular Clients tab, once each.
   const regularFixes = read('regular-fixes.json') || [];
-  return { regulars, contacts, changes, regularFixes };
+  // Who gets the weekly report: kept in the local settings only, never in git.
+  const weeklyReportTo = [].concat(settings.weeklyReportTo || []).join(', ');
+  return { regulars, contacts, changes, regularFixes, weeklyReportTo };
 }
 
 const swapNodeModules = {

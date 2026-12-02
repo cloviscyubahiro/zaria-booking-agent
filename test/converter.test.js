@@ -39,6 +39,7 @@ test('the example workbook converts to valid config', async () => {
 });
 
 const { convertSheets } = await import('../src/workbook.js');
+const { withDefaults } = await import('../src/config.js');
 
 // The Google Sheet layout used by the Apps Script version: Email instead of Number.
 function googleSheet({ contacts, channel = 'Email' }) {
@@ -161,4 +162,43 @@ test('Google Sheet: the Free slots column and the opening hours setting', () => 
   assert.deepEqual(res.settings.openingHours, { start: '07:00', end: '00:00' });
   // An older sheet without the row keeps the usual hours.
   assert.deepEqual(convertSheets(googleSheet({ contacts: [] })).settings.openingHours, { start: '08:00', end: '23:00' });
+});
+
+test('Settings rows: confirmation wait, instant days and the weekly report', () => {
+  const sheets = googleSheet({ contacts: [] });
+  sheets[2].data.push(
+    ['Announce a new booking after (minutes)', '3'],
+    ['Email bookings straight away for the next (days)', '1'],
+    ['Weekly report to', 'Finance@Example.com'],
+    ['Weekly report day', 'Tuesday'],
+    ['Weekly report time', '09:30'],
+  );
+  const res = convertSheets(sheets);
+  assert.deepEqual(res.errors, []);
+  const s = withDefaults(res.settings);
+  assert.equal(s.confirmMinutes, 3);
+  assert.equal(s.instantAlertDays, 1);
+  assert.deepEqual(s.weeklyReportTo, ['finance@example.com']);
+  assert.equal(s.weeklyReportDay, 'Tuesday');
+  assert.equal(s.weeklyReportTime, '09:30');
+
+  // Empty cells keep the defaults.
+  const empty = googleSheet({ contacts: [] });
+  empty[2].data.push(
+    ['Announce a new booking after (minutes)', ''],
+    ['Email bookings straight away for the next (days)', ''],
+    ['Weekly report to', ''],
+    ['Weekly report day', ''],
+    ['Weekly report time', ''],
+  );
+  const res2 = convertSheets(empty);
+  assert.deepEqual(res2.errors, []);
+  const d = withDefaults(res2.settings);
+  assert.deepEqual([d.confirmMinutes, d.instantAlertDays, d.weeklyReportTo, d.weeklyReportDay, d.weeklyReportTime], [5, 2, [], 'Monday', '08:00']);
+
+  // A mistake is a Settings mistake (the agent keeps its last good settings).
+  const bad = googleSheet({ contacts: [] });
+  bad[2].data.push(['Weekly report to', 'finance@example'], ['Announce a new booking after (minutes)', 'five']);
+  assert.ok(convertSheets(bad).errors.some((e) => /Weekly report to/.test(e)));
+  assert.ok(convertSheets(bad).errors.some((e) => /confirmMinutes/.test(e)));
 });

@@ -96,7 +96,13 @@ function setup({ at = '2026-10-06T08:00:00Z', settings = {}, regulars = REGULARS
   const ticqet = new FakeTicqet(clock);
   const phone = new FakePhone();
   const cfg = {
-    settings: withDefaults({ timezone: 'UTC', sendWelcome: false, ...settings, watch: { windowDays: 14, settleSeconds: 0, probeMinutes: 5, ...settings.watch } }),
+    // Scenarios written before the staff-feedback upgrade keep their meaning:
+    // no confirmation wait, every date alerted at once, two reminders. New
+    // scenarios pass the new values explicitly.
+    settings: withDefaults({
+      timezone: 'UTC', sendWelcome: false, confirmMinutes: 0, instantAlertDays: 14, attendantReminderMinutes: [60, 15],
+      ...settings, watch: { windowDays: 14, settleSeconds: 0, probeMinutes: 5, ...settings.watch },
+    }),
     regulars,
     contacts,
   };

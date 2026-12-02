@@ -268,11 +268,16 @@ test('setup creates the tabs and the 5-minute timer; the first check is silent',
   assert.equal(contacts[3][8], 'Free slots');
   assert.deepEqual(contacts[5].slice(0, 7), ['Alex', 'Attendant', '', true, true, true, true]);
   assert.equal(g.sheet('Settings').get(g.sheet('Settings').find('Channel'), 2), 'Preview');
-  assert.deepEqual(g.sheet('Settings').rows().slice(-4).map((r) => r.slice(0, 2)), [
+  assert.deepEqual(g.sheet('Settings').rows().slice(-9).map((r) => r.slice(0, 2)), [
     ['Event day: one booking of at least (hours)', '6'],
     ['Umuganda (last Saturday of the month)', '08:00-11:00'],
     ['Car-free day hours', '07:00-10:00'],
     ['Free slots: opening hours', '08:00-23:00'],
+    ['Announce a new booking after (minutes)', '5'],
+    ['Email bookings straight away for the next (days)', '2'],
+    ['Weekly report to', ''],
+    ['Weekly report day', 'Monday'],
+    ['Weekly report time', '08:00'],
   ]);
   assert.deepEqual(g.sheet('Facilities').rows().slice(3).map((r) => r.slice(0, 3)), [
     ['Multi-Purpose Court', COURT, 'Yes'],
@@ -564,11 +569,16 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
     ['5-a-side Pitch B', PITCH_B, 'Yes', ''],
   ]);
   assert.match(g.sheet('Facilities').get(2, 1), /^Every facility with Watch = Yes is watched/);
-  assert.deepEqual(g.sheet('Settings').rows().slice(-4).map((r) => r.slice(0, 2)), [
+  assert.deepEqual(g.sheet('Settings').rows().slice(-9).map((r) => r.slice(0, 2)), [
     ['Event day: one booking of at least (hours)', '6'],
     ['Umuganda (last Saturday of the month)', '08:00-11:00'],
     ['Car-free day hours', '07:00-10:00'],
     ['Free slots: opening hours', '08:00-23:00'],
+    ['Announce a new booking after (minutes)', '5'],
+    ['Email bookings straight away for the next (days)', '2'],
+    ['Weekly report to', ''],
+    ['Weekly report day', 'Monday'],
+    ['Weekly report time', '08:00'],
   ]);
   assert.equal(g.sheet('Settings').get(4, 2), 'Email', 'the channel is kept');
   const log = g.sheet('Bookings Log').rows();
@@ -694,6 +704,21 @@ test('the build pre-fills names and emails from config/, never phone numbers', (
   assert.deepEqual(d.contacts.map((c) => [c.name, c.email]), [['Clovis', 'boss@example.com'], ['Alex', '']]);
   assert.doesNotMatch(JSON.stringify(d), /0788/, 'no phone numbers');
   assert.deepEqual(d.changes, [{ date: '2026-10-10', facility: '', client: 'Local Champions', newTime: '12:00-14:00', reason: 'Car-free day', email: false }]);
+  assert.equal(d.weeklyReportTo, '', 'no report address in the local settings: none in the build');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ weeklyReportTo: 'finance@example.com' }));
+  assert.equal(localDefaults(dir).weeklyReportTo, 'finance@example.com');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ weeklyReportTo: ['finance@example.com', 'boss@example.com'] }));
+  assert.equal(localDefaults(dir).weeklyReportTo, 'finance@example.com, boss@example.com');
+});
+
+test('the report address from the build fills the new "Weekly report to" row of an existing sheet', async () => {
+  const g = makeGoogle('2026-10-10T07:00:00Z');
+  vm.runInContext(await buildAppsScript({ defaults: { ...DEFAULTS, weeklyReportTo: 'finance@example.com' }, write: false }), g.context);
+  courtOnlySheet(g);
+  await g.run('runAgent');
+  const settings = g.sheet('Settings');
+  assert.equal(settings.get(settings.find('Weekly report to'), 2), 'finance@example.com');
+  assert.equal(g.status()['Mistakes in the sheet'], 'None');
 });
 
 test('the test email goes to the admin and to whoever runs it', async () => {
