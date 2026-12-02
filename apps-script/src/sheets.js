@@ -435,6 +435,27 @@ export function upgradeSettings(ss, settings, prefill = {}) {
   return missing.map(([label]) => `Settings: added "${label}"`);
 }
 
+// The team asked for one reminder, 60 minutes before. A sheet that still has
+// the old second reminder (15) has it emptied - once, so a value typed later
+// stays.
+export function clearReminder2(ss, props) {
+  const steps = new Set(props.get('sheetUpgrades', []));
+  if (steps.has('reminder2-cleared')) return [];
+  const out = [];
+  const sh = ss.getSheetByName(TABS.settings);
+  if (sh) {
+    const values = sh.getDataRange().getValues();
+    const i = values.findIndex((r) => norm(r[0]).startsWith('attendant reminder 2'));
+    if (i >= 0 && String(values[i][1]).trim() === '15') {
+      sh.getRange(i + 1, 2).setValue('');
+      out.push('Settings: emptied "Attendant reminder 2" - one reminder, 60 minutes before');
+    }
+  }
+  steps.add('reminder2-cleared');
+  props.set('sheetUpgrades', [...steps]);
+  return out;
+}
+
 // Logs made when only the court was watched get a Facility column (all their
 // rows are the court's).
 export function upgradeBookingsLog(ss, courtName) {
@@ -645,6 +666,7 @@ export function upgradeSheet(ss, { settings, prefill, props }) {
   step('Contacts (free slots)', () => upgradeContactsFreeSlots(ss, prefill.contacts || []));
   step('Facilities', () => upgradeFacilities(ss, known));
   step('Settings', () => upgradeSettings(ss, settings, prefill));
+  step('Settings (one reminder)', () => clearReminder2(ss, props));
   step('Bookings Log', () => upgradeBookingsLog(ss, settings.court.name));
   step('Regular Clients', () => prefillRegulars(ss, prefill.regulars || [], props, known));
   step('Regular Clients (timetable changes)', () => applyRegularFixes(ss, prefill.regularFixes || [], props, known));

@@ -136,3 +136,7 @@ test('weekly report addresses: separators, capitals, repeats and typos', () => {
   const once = withDefaults({ weeklyReportTo: 'finance@example.com' });
   assert.deepEqual(withDefaults(once).weeklyReportTo, ['finance@example.com']);
 });
+
+test('one reminder by default, 60 minutes before', () => {
+  assert.deepEqual(withDefaults({}).attendantReminderMinutes, [60]);
+});

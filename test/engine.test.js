@@ -1254,3 +1254,30 @@ test("a regular team's booking made the day before sends nothing; the reminder n
   assert.deepEqual(to(reminders), [ATTENDANT]);
   assert.match(reminders[0].text, /Multi-Purpose Court, today 3:00-5:00 PM: Horizon \(regular client\)\.\nPlease open it and have balls ready by 2:45 PM\./);
 });
+
+// ---------- one reminder ----------
+
+test('one reminder: 60 minutes before, to anyone ticked for either reminder, ready by 15 minutes before', async () => {
+  const contacts = [{ phone: TEAM1, reminder1: true }, { phone: ATTENDANT, reminder2: true }, { phone: TEAM3, alerts: true }];
+  const { clock, ticqet, phone, engine } = setup({ at: '2026-10-06T15:00:00Z', contacts, settings: { attendantReminderMinutes: [60] } });
+  ticqet.set(TUE6, [{ id: 'mtn', seats: ['17', '18'] }]);
+  await engine.tick();
+  clock.set('2026-10-06T16:00:00Z');
+  await engine.minuteTick();
+  assert.deepEqual(to(phone.kind('reminder')), [TEAM1, ATTENDANT].sort());
+  assert.match(phone.kind('reminder')[0].text, /have balls ready by 4:45 PM\./);
+  clock.set('2026-10-06T16:45:00Z');
+  await engine.minuteTick();
+  assert.equal(phone.kind('reminder').length, 2, 'no second reminder');
+});
+
+test('event day with one reminder: ready by 15 minutes before the event', async () => {
+  const { clock, ticqet, phone, engine } = setup({ at: '2026-10-06T08:00:00Z', settings: { attendantReminderMinutes: [60], eventMinHours: 6 } });
+  ticqet.set(TUE6, [{ id: 'ev', seats: hours(10, 18) }]);
+  await engine.tick();
+  clock.set('2026-10-06T09:00:00Z');
+  await engine.minuteTick();
+  const today = phone.kind('event-today');
+  assert.deepEqual(to(today), [ATTENDANT]);
+  assert.match(today[0].text, /by 9:45 AM/);
+});

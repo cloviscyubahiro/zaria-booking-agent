@@ -299,11 +299,17 @@ export function convertSheets(sheets, baseSettings = DEFAULT_SETTINGS) {
   }
 
   // A reminder column nobody is ticked in (or only people without an address).
+  // With one reminder, everyone ticked in either column gets it.
   if (settings && ct && (ct.col('reminder 1') >= 0 || ct.col('reminder 2') >= 0)) {
-    settings.attendantReminderMinutes.slice(0, 2).forEach((mins, i) => {
-      const key = i === 0 ? 'reminder1' : 'reminder2';
-      if (!contacts.some((x) => x[key])) warnings.push(`Nobody gets Reminder ${i + 1} (${mins} min before a session): tick someone in that column.`);
-    });
+    const mins = settings.attendantReminderMinutes;
+    if (mins.length === 1) {
+      if (!contacts.some((x) => x.reminder1 || x.reminder2)) warnings.push(`Nobody gets Reminder 1 (${mins[0]} min before a session): tick someone in the Reminder 1 or Reminder 2 column.`);
+    } else {
+      mins.slice(0, 2).forEach((m, i) => {
+        const key = i === 0 ? 'reminder1' : 'reminder2';
+        if (!contacts.some((x) => x[key])) warnings.push(`Nobody gets Reminder ${i + 1} (${m} min before a session): tick someone in that column.`);
+      });
+    }
   }
 
   // Contacts who cannot be reached on the chosen channel.

@@ -32,7 +32,9 @@ export const DEFAULT_SETTINGS = {
   dailyUpdateTime: '06:30',
   weeklyOverviewDay: 'Monday',
   weeklyOverviewTime: '06:30',
-  attendantReminderMinutes: [60, 15],
+  // One reminder, 60 minutes before (the team asked for one). A second number
+  // (e.g. [60, 15]) brings back a second reminder, with its own column.
+  attendantReminderMinutes: [60],
   quietHours: { start: '23:00', end: '06:00' },
   technicalAlertAfterMinutes: 15,
   renewalReminderDaysBefore: 3,

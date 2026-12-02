@@ -395,8 +395,7 @@ test('preview, then email: welcome, new booking, nothing twice, reminders, Ticqe
   const reminders = g.sent.filter((m) => /Reminder|Starts in/.test(m.subject));
   assert.deepEqual(reminders.map((m) => [m.to, m.subject.split(':')[0]]), [
     ['alex@gmail.com', 'Reminder'],
-    ['alex@gmail.com', 'Starts in 15 min'],
-  ], 'each reminder once, to the attendant only');
+  ], 'one reminder, once, to the attendant only');
   g.clearSent();
 
   // Ticqet stops answering: the admin hears once, after 15 minutes, and again when it is back.
@@ -476,7 +475,8 @@ test('a sheet made before the split gets Reminder 1 and Reminder 2 columns, with
   assert.deepEqual(sh.rows()[6].slice(5), [false, false, true, false], 'Admin alerts moved one column right, still ticked');
   assert.equal(sh.rows()[4][8], true, 'Free slots ticked for Jimmy, as the build says');
 
-  // The team then moves the 60-min reminder to Jimmy, and keeps Alex on the 15-min one.
+  // The team then ticks Jimmy for Reminder 1 and keeps Alex on Reminder 2 only.
+  // With one reminder (60 min), everyone ticked in either column gets it.
   sh.set(5, 6, true);
   sh.set(6, 6, false);
   g.clearSent();
@@ -486,7 +486,7 @@ test('a sheet made before the split gets Reminder 1 and Reminder 2 columns, with
   }
   assert.deepEqual(g.sent.filter((m) => /^(Reminder|Starts in)/.test(m.subject)).map((m) => [m.to, m.subject.split(':')[0]]), [
     ['jimmy@zaria.rw', 'Reminder'],
-    ['alex@gmail.com', 'Starts in 15 min'],
+    ['alex@gmail.com', 'Reminder'],
   ]);
 });
 
@@ -649,7 +649,7 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
     await g.run('runAgent');
   }
   const reminders = g.sent.filter((m) => /^Reminder/.test(m.subject));
-  assert.deepEqual(reminders.map((m) => m.to), ['jimmy@zaria.rw'], 'Reminder 1 is Jimmy\'s');
+  assert.deepEqual(reminders.map((m) => m.to), ['jimmy@zaria.rw', 'alex@gmail.com'], 'one reminder: Jimmy (Reminder 1) and Alex (Reminder 2)');
   assert.equal(reminders[0].subject, 'Reminder: Today 12:00 PM: 5-a-side Pitch A and 5-a-side Pitch B');
   assert.match(reminders[0].body, /5-a-side Pitch A, 12:00-2:00 PM: LOCAL CHAMPIONS \(regular client\) - moved from 8:00-10:00 AM \(Car-free day\)\./);
   assert.ok(!g.sent.some((m) => /8:00-10:00 AM: LOCAL CHAMPIONS/.test(m.body)), 'nothing for the usual morning hours');
@@ -787,4 +787,20 @@ test('timetable changes from the build are made on the Regular Clients tab once,
   g.at('2026-10-19T08:05:00Z');
   await g.run('runAgent');
   assert.ok(rows().some((r) => r.startsWith('Horizon')), 'not removed a second time');
+});
+
+test('an upgraded sheet whose Reminder 2 says 15 has it emptied once; a 15 typed again stays', async () => {
+  const g = makeGoogle('2026-10-10T07:00:00Z');
+  vm.runInContext(code, g.context);
+  courtOnlySheet(g);
+  await g.run('runAgent');
+  const settings = g.sheet('Settings');
+  const row = settings.find('Attendant reminder 2 (minutes before)');
+  assert.equal(settings.get(row, 2), '', 'one reminder, 60 minutes before');
+  assert.equal(settings.get(settings.find('Attendant reminder 1 (minutes before)'), 2), '60');
+  assert.match(g.status()['Last changes the agent made to this sheet'], /Settings: emptied "Attendant reminder 2" - one reminder, 60 minutes before/);
+  settings.set(row, 2, '15');
+  g.at('2026-10-10T07:05:00Z');
+  await g.run('runAgent');
+  assert.equal(settings.get(row, 2), '15', 'a value typed later is kept');
 });

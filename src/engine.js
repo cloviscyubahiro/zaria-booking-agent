@@ -50,6 +50,9 @@ const ALERT_KINDS = new Set(['new-booking', 'bookings-digest', 'cancelled', 'cha
 // A reminder may go out up to 5 min late (e.g. after a restart). When the agent
 // only runs every few minutes, settings.reminderToleranceMinutes widens this.
 const REMINDER_TOLERANCE_MIN = 5;
+// With one reminder, attendants are asked to be ready this long before the start
+// (with two, by the second reminder).
+const READY_GAP_MIN = 15;
 const MORNING_GRACE_MIN = 180; // send the morning update up to 3 h late, never in the evening
 const MORNING_DATA_WAIT_MIN = 15; // wait this long for fresh Ticqet data before the morning update
 const UMUGANDA_NOTICE_DAYS = 3; // the admin hears about sessions during Umuganda up to 3 days before
@@ -850,7 +853,7 @@ export class Engine {
     const today = this.today(n);
     const iso = isoDate(today);
     const cur = this.minuteOfDay(n);
-    const readyGap = mins.length > 1 ? mins[mins.length - 1] : 0; // ready by the last reminder
+    const readyGap = mins.length > 1 ? mins[mins.length - 1] : READY_GAP_MIN; // ready by the last reminder
     const tolerance = this.settings.reminderToleranceMinutes ?? REMINDER_TOLERANCE_MIN;
     const due = mins.map(() => new Map()); // per reminder: start hour -> sessions
 
@@ -874,7 +877,9 @@ export class Engine {
     store.saveReminders(this.reminders);
     for (let i = 0; i < mins.length; i++) {
       for (const [startHour, items] of [...due[i]].sort((a, b) => a[0] - b[0])) {
-        await this.send('reminder', fmt.reminder(items, mins[i], i === 0, startHour * 60 - readyGap), recipients(this.cfg, i === 0 ? 'reminder1' : 'reminder2'));
+        // One reminder: everyone ticked for Reminder 1 or Reminder 2 gets it.
+        const group = mins.length === 1 ? 'attendants' : i === 0 ? 'reminder1' : 'reminder2';
+        await this.send('reminder', fmt.reminder(items, mins[i], i === 0, startHour * 60 - readyGap), recipients(this.cfg, group));
       }
     }
   }
@@ -889,7 +894,7 @@ export class Engine {
     const today = this.today(n);
     const iso = isoDate(today);
     const cur = this.minuteOfDay(n);
-    const readyGap = mins.length > 1 ? mins[mins.length - 1] : 0;
+    const readyGap = mins.length > 1 ? mins[mins.length - 1] : READY_GAP_MIN;
     for (const f of this.facilities) {
       const events = (this.liveBookingsOn(f, today) || []).filter((b) => this.isEventBooking(b));
       if (!events.length) continue;

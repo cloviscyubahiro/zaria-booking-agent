@@ -81,6 +81,7 @@ test('Google Sheet contacts: a column per reminder, and a warning if one has nob
     ['Jimmy', 'Operations', 'jimmy@gmail.com', true, true, true, false, false],
     ['Alex', 'Attendant', '', true, true, false, true, false],
   );
+  sheets[2].data.push(['Attendant reminder 1 (minutes before)', '60'], ['Attendant reminder 2 (minutes before)', '15']);
   const res = convertSheets(sheets);
   assert.deepEqual(res.errors, []);
   assert.deepEqual(res.contacts[0], {
@@ -201,4 +202,17 @@ test('Settings rows: confirmation wait, instant days and the weekly report', () 
   bad[2].data.push(['Weekly report to', 'finance@example'], ['Announce a new booking after (minutes)', 'five']);
   assert.ok(convertSheets(bad).errors.some((e) => /Weekly report to/.test(e)));
   assert.ok(convertSheets(bad).errors.some((e) => /confirmMinutes/.test(e)));
+});
+
+test('one reminder: no "Nobody gets Reminder" warning while someone is ticked for either reminder', () => {
+  const sheets = googleSheet({ contacts: [] });
+  sheets[0].data[2] = ['Name', 'Role', 'Email', 'New booking alerts', 'Daily & weekly updates', 'Reminder 1 (60 min before)', 'Reminder 2 (15 min before)', 'Admin alerts'];
+  sheets[0].data.push(['Alex', 'Attendant', 'alex@gmail.com', true, true, false, true, false]);
+  sheets[2].data.push(['Attendant reminder 1 (minutes before)', '60'], ['Attendant reminder 2 (minutes before)', '']);
+  const res = convertSheets(sheets);
+  assert.deepEqual(res.settings.attendantReminderMinutes, [60]);
+  assert.ok(!res.warnings.some((w) => /Nobody gets Reminder/.test(w)), res.warnings.join('\n'));
+  sheets[0].data[3] = ['Alex', 'Attendant', 'alex@gmail.com', true, true, false, false, false];
+  const none = convertSheets(sheets);
+  assert.ok(none.warnings.some((w) => /^Nobody gets Reminder 1 \(60 min before a session\)/.test(w)), none.warnings.join('\n'));
 });
