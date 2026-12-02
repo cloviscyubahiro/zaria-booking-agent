@@ -371,17 +371,6 @@ export function scheduleChange(c, { updated = false } = {}) {
   return lines.join('\n');
 }
 
-// Umuganda is coming: sessions booked during it. `items` = sessions with their
-// facility; `umuganda` = { start, end } in minutes.
-export function umugandaHeadsUp(date, umuganda, items) {
-  return [
-    `${HEAD}: Umuganda on ${dayText(date)}`,
-    `Umuganda is ${minuteSpan(umuganda.start, umuganda.end)}. Booked during Umuganda:`,
-    ...items.map(headsUpLine),
-    'If they move or will not play, add a row on the Schedule Changes tab and tick Email everyone.',
-  ].join('\n');
-}
-
 // A car-free day is coming (the admin wrote it on the Schedule Changes tab):
 // sessions booked during its hours. Same shape as the Umuganda heads-up.
 export function carFreeHeadsUp(date, span, items) {
@@ -426,22 +415,6 @@ export function regularSlotCheck(items, maxLines = 5) {
   return lines.join('\n');
 }
 
-// Regular clients' hours that are OPEN on Ticqet in the coming days - anyone
-// could book them online. `items` = [{ day, facility, client, range }].
-export function openRegularSlots(items) {
-  const byDay = new Map();
-  for (const it of items) {
-    const k = dateNum(it.day);
-    if (!byDay.has(k)) byDay.set(k, { day: it.day, parts: [] });
-    byDay.get(k).parts.push(`${it.facility} ${compactRange(it.range.startHour, it.range.endHour)} ${it.client}${it.hidden ? '' : ' (rest booked)'}`);
-  }
-  const lines = [`${HEAD}: Regular hours not booked on Ticqet`];
-  for (const [, v] of [...byDay].sort((a, b) => a[0] - b[0])) lines.push(`${dayText(v.day)}: ${v.parts.join('; ')}`);
-  if (items.some((it) => it.hidden)) lines.push('The team is not told about a session with nothing booked on Ticqet.');
-  lines.push('Anyone can book these hours online. If the client plays then, block them on Ticqet. If the hours changed, fix the Regular Clients tab. If the client stopped, set an Until date.');
-  return lines.join('\n');
-}
-
 // Many bookings vanished at once - more likely a Ticqet glitch or change than
 // real cancellations, so the team is not alerted.
 export function massRemoval(bookings) {
@@ -476,34 +449,6 @@ export function technicalRecovered(minutesDown) {
   ].join('\n');
 }
 
-// Regular arrangements about to end. `items` = [{ client, until: {y,m,d},
-// daysLeft, hours: "5-a-side Pitch B Mon 6-7PM" }], one per client and end date.
-export function renewals(items) {
-  const when = (n) => (n === 0 ? 'today' : `in ${n} ${plural(n, 'day', 'days')}`);
-  if (items.length === 1) {
-    const it = items[0];
-    return [
-      `${HEAD}: Renewal due`,
-      `${possessive(it.client)} arrangement ends ${dayText(it.until)} (${when(it.daysLeft)}).`,
-      it.hours,
-      'When renewed, update the Until date on the Regular Clients tab. If not, free the hours on Ticqet.',
-    ].join('\n');
-  }
-  const lines = [`${HEAD}: Renewals due`];
-  const byDate = new Map();
-  for (const it of [...items].sort((a, b) => dateNum(a.until) - dateNum(b.until) || a.client.localeCompare(b.client))) {
-    const k = dateNum(it.until);
-    if (!byDate.has(k)) byDate.set(k, { it, list: [] });
-    byDate.get(k).list.push(it);
-  }
-  for (const { it, list } of byDate.values()) {
-    lines.push(`Ending ${dayText(it.until)} (${when(it.daysLeft)}):`);
-    for (const x of list) lines.push(`${x.client} - ${x.hours}`);
-  }
-  lines.push('When renewed, update the Until dates on the Regular Clients tab. If not, free the hours on Ticqet.');
-  return lines.join('\n');
-}
-
 // The daily message limit was reached - a safety stop against runaway costs.
 export function sendCapReached(cap) {
   return [
@@ -526,6 +471,58 @@ export function alertsPaused(sent, cap) {
 // Held admin notes from the night, as one morning message.
 export function adminOvernight(lines) {
   return [`${HEAD}: Overnight checks`, ...lines].join('\n');
+}
+
+// The admin's one email each morning, after the morning update. Only the
+// sections with something in them; null when there is nothing to say.
+//   overnight   lines held by quiet hours (checks, mass removal, Ticqet back)
+//   blocks      [{ facility, date: iso, startHour, endHour, client }]: exact
+//               blocks, for later dates, of slots listed as open
+//   open        [{ day, facility, client, range, hidden }]: regular hours not
+//               booked on Ticqet (hidden = nothing booked, left out for the team)
+//   renewals    [{ client, until, daysLeft, hours }]
+//   umuganda    { date, span: { start, end }, items: [session] } or null
+//   rowProblems [{ row, client, problem }]: Regular Clients rows to fix
+export function adminNotes({ overnight = [], blocks = [], open = [], renewals = [], umuganda = null, rowProblems = [] } = {}) {
+  const lines = [`${HEAD}: Admin notes`];
+  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (blocks.length) {
+    lines.push('Check these were your blocks:');
+    for (const b of blocks) lines.push(`${b.facility}, ${dayText(dayFromIso(b.date))}, ${formatRange(b.startHour, b.endHour)}: ${b.client}`);
+  }
+  if (open.length) {
+    lines.push('Regular hours not booked on Ticqet:');
+    const byDay = new Map();
+    for (const it of open) {
+      const k = dateNum(it.day);
+      if (!byDay.has(k)) byDay.set(k, { day: it.day, parts: [] });
+      byDay.get(k).parts.push(`${it.facility} ${compactRange(it.range.startHour, it.range.endHour)} ${it.client}${it.hidden ? '' : ' (rest booked)'}`);
+    }
+    for (const [, v] of [...byDay].sort((a, b) => a[0] - b[0])) lines.push(`${dayText(v.day)}: ${v.parts.join('; ')}`);
+  }
+  if (renewals.length) {
+    lines.push('Renewals due:');
+    const when = (n) => (n === 0 ? 'today' : `in ${n} ${plural(n, 'day', 'days')}`);
+    const byDate = new Map();
+    for (const it of [...renewals].sort((a, b) => dateNum(a.until) - dateNum(b.until) || a.client.localeCompare(b.client))) {
+      const k = dateNum(it.until);
+      if (!byDate.has(k)) byDate.set(k, { it, list: [] });
+      byDate.get(k).list.push(it);
+    }
+    for (const { it, list } of byDate.values()) {
+      lines.push(`Ending ${dayText(it.until)} (${when(it.daysLeft)}):`);
+      for (const x of list) lines.push(`${x.client} - ${x.hours}`);
+    }
+  }
+  if (umuganda && umuganda.items.length) {
+    lines.push(`Umuganda on ${dayText(umuganda.date)}, ${minuteSpan(umuganda.span.start, umuganda.span.end)}:`);
+    lines.push(...umuganda.items.map(headsUpLine));
+  }
+  if (rowProblems.length) {
+    lines.push('Regular Clients rows to fix:');
+    for (const p of rowProblems) lines.push(`Row ${p.row}${p.client ? ` (${p.client})` : ''}: ${p.problem}`);
+  }
+  return lines.length > 1 ? lines.join('\n') : null;
 }
 
 // The setup sheet has a mistake. The agent keeps the last good settings.

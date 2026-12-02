@@ -155,15 +155,45 @@ test('cancelled message says the slot is free, and whose it was', () => {
   assert.match(fmt.cancelledBooking(booking, COURT, 'MTN'), /FREE \(was MTN's regular slot\)/);
 });
 
-test('renewals due the same morning come as one message', () => {
+test('adminNotes: only the sections that have something; null when empty', () => {
+  assert.equal(fmt.adminNotes({}), null);
+  const t = fmt.adminNotes({ blocks: [{ facility: '5-a-side Pitch B', date: '2026-12-17', startHour: 20, endHour: 22, client: 'Habesha' }],
+    rowProblems: [{ row: 7, client: 'Habesha', problem: 'End must be after Start.' }] });
+  assert.equal(t, 'ZARIA COURT: Admin notes\nCheck these were your blocks:\n5-a-side Pitch B, Thu 17 Dec, 8:00-10:00 PM: Habesha\nRegular Clients rows to fix:\nRow 7 (Habesha): End must be after Start.');
+});
+
+test('adminNotes: every section, in order; renewals grouped by end date', () => {
   const until = { y: 2026, m: 10, d: 31 };
-  const one = fmt.renewals([{ client: 'KESA', until, daysLeft: 3, hours: '5-a-side Pitch B: Mon 6-7PM' }]);
-  assert.equal(one, 'ZARIA COURT: Renewal due\nKESA\'s arrangement ends Sat 31 Oct (in 3 days).\n5-a-side Pitch B: Mon 6-7PM\nWhen renewed, update the Until date on the Regular Clients tab. If not, free the hours on Ticqet.');
-  const many = fmt.renewals([
-    { client: 'LIONS', until, daysLeft: 3, hours: '5-a-side Pitch B: Wed 7-9PM' },
-    { client: 'KESA', until, daysLeft: 3, hours: '5-a-side Pitch B: Mon 6-7PM' },
-  ]);
-  assert.match(many, /^ZARIA COURT: Renewals due\nEnding Sat 31 Oct \(in 3 days\):\nKESA - 5-a-side Pitch B: Mon 6-7PM\nLIONS - 5-a-side Pitch B: Wed 7-9PM\n/);
+  const s = { facility: COURT, startHour: 17, endHour: 19, client: 'Oxygen 250' };
+  const t = fmt.adminNotes({
+    overnight: ['Ticqet booking in MTN\'s usual slot, Tue 6 Oct 5:00-7:00 PM (2 hrs).'],
+    blocks: [{ facility: COURT, date: '2026-10-13', startHour: 17, endHour: 19, client: 'MTN' }],
+    open: [{ day, facility: COURT, client: 'MTN', range: { startHour: 17, endHour: 19 }, hidden: true }],
+    renewals: [
+      { client: 'LIONS', until, daysLeft: 3, hours: '5-a-side Pitch B: Wed 7-9PM' },
+      { client: 'KESA', until, daysLeft: 3, hours: '5-a-side Pitch B: Mon 6-7PM' },
+    ],
+    umuganda: { date: { y: 2026, m: 10, d: 31 }, span: { start: 480, end: 660 }, items: [s] },
+    rowProblems: [{ row: 7, client: 'Habesha', problem: 'End must be after Start.' }],
+  });
+  assert.equal(t, [
+    'ZARIA COURT: Admin notes',
+    'Overnight:',
+    'Ticqet booking in MTN\'s usual slot, Tue 6 Oct 5:00-7:00 PM (2 hrs).',
+    'Check these were your blocks:',
+    'Multi-Purpose Court, Tue 13 Oct, 5:00-7:00 PM: MTN',
+    'Regular hours not booked on Ticqet:',
+    'Tue 6 Oct: Multi-Purpose Court 5-7PM MTN',
+    'Renewals due:',
+    'Ending Sat 31 Oct (in 3 days):',
+    'KESA - 5-a-side Pitch B: Mon 6-7PM',
+    'LIONS - 5-a-side Pitch B: Wed 7-9PM',
+    'Umuganda on Sat 31 Oct, 8:00-11:00 AM:',
+    'Multi-Purpose Court: 5:00-7:00 PM Oxygen 250 (regular)',
+    'Regular Clients rows to fix:',
+    'Row 7 (Habesha): End must be after Start.',
+  ].join('\n'));
+  assert.equal(toEmail(t, { kind: 'admin-notes' }).subject, 'Admin notes');
 });
 
 test('every message uses plain SMS characters, and alerts fit in one SMS', () => {
@@ -176,13 +206,15 @@ test('every message uses plain SMS characters, and alerts fit in one SMS', () =>
     fmt.lastMinute(s, COURT, 40),
     fmt.dailyUpdate(day, [{ name: COURT, sessions: [s] }], { overnight: ['New: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM (2 hrs)'] }),
     fmt.bookingsDigest([booking, booking]), fmt.regularSlotCheck([{ booking, client: 'MTN', inside: true }]),
-    fmt.openRegularSlots([{ day, facility: COURT, client: 'MTN', range: { startHour: 17, endHour: 19 } }]),
+    fmt.adminNotes({ overnight: ['x'], blocks: [{ facility: COURT, date: '2026-10-13', startHour: 17, endHour: 19, client: 'MTN' }],
+      open: [{ day, facility: COURT, client: 'MTN', range: { startHour: 17, endHour: 19 } }],
+      renewals: [{ client: 'RwandAir', until: day, daysLeft: 3, hours: 'Multi-Purpose Court: Mon 5-7PM' }],
+      umuganda: { date: day, span: { start: 480, end: 660 }, items: [s] }, rowProblems: [{ row: 7, client: 'Habesha', problem: 'End must be after Start.' }] }),
     fmt.massRemoval([booking]), fmt.technicalAlert(16), fmt.technicalRecovered(20),
-    fmt.renewals([{ client: 'RwandAir', until: day, daysLeft: 3, hours: 'Multi-Purpose Court: Mon 5-7PM' }]), fmt.sendCapReached(300),
+    fmt.sendCapReached(300),
     fmt.alertsPaused(60, 90), fmt.testMessage('WhatsApp'), fmt.facilitiesAdded([PITCH_A, PITCH_B]),
     fmt.welcome({ channelName: 'WhatsApp', facilities: [COURT, PITCH_A], dailyTime: '6:30 AM', adminName: 'Clovis' }),
     fmt.eventDay({ facility: COURT, date: day, when: 'today', ranges: [{ startHour: 7, endHour: 24 }], teams: [s] }),
-    fmt.umugandaHeadsUp(day, { start: 480, end: 660 }, [s]),
     fmt.carFreeHeadsUp(day, { start: 420, end: 600 }, [s]),
     fmt.eventToday({ facility: COURT, date: day, ranges: [{ startHour: 7, endHour: 10 }, { startHour: 12, endHour: 24 }], readyBy: 405 }),
     fmt.scheduleChange({ date: '2026-10-18', kind: 'carfree', reason: 'Car-free day - roads closed near the court', span: { start: 420, end: 600 } }),

@@ -22,8 +22,9 @@
 //   team+admin  event days (one booking of many hours): the day before, with the
 //               teams to call because the facility is not available
 //   everyone    schedule changes the admin writes on the sheet (car-free day...)
-//   admin       possible double-bookings, open regular slots, renewals,
-//               Umuganda and car-free day heads-up, technical alarms, anything unusual
+//   admin       possible double-bookings, car-free day heads-up, technical
+//               alarms, anything unusual; each morning ONE "Admin notes" email
+//               (held checks, open regular slots, renewals, Umuganda, rows to fix)
 //   nobody      bookings the admin asked to ignore (made by mistake on Ticqet)
 
 import { log, mask } from './logger.js';
@@ -41,8 +42,8 @@ import { sameName } from './facilities.js';
 
 // Admin messages are never blocked by the daily message cap.
 const ADMIN_KINDS = new Set([
-  'regular-slot-check', 'mass-removal', 'open-regular-slots', 'renewal',
-  'technical', 'technical-recovered', 'send-cap', 'admin-overnight', 'umuganda', 'carfree',
+  'regular-slot-check', 'mass-removal', 'admin-notes',
+  'technical', 'technical-recovered', 'send-cap', 'admin-overnight', 'carfree',
 ]);
 // Booking alerts are the first to pause when the day's messages run low, so
 // reminders, updates and event notices still go out.
@@ -503,8 +504,18 @@ export class Engine {
         // was left open - the admin checks it.
         if (b.slots.length === win.endHour - win.startHour) {
           if (this.jobs[`open|${isoDate(b.date)}|${b.facilityId}|${regular}|${win.startHour}`]) {
-            log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - asking admin to check`);
-            checks.push({ booking: b, client: regular, inside: true });
+            if (this.isSoon(b.date, n)) {
+              log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - asking admin to check`);
+              checks.push({ booking: b, client: regular, inside: true });
+            } else {
+              // A later date: one line in the next Admin notes.
+              log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - in the next Admin notes`);
+              this.deferred.push({
+                audience: 'admin', kind: 'block-check', wait: 'morning', at: this.stamp(),
+                block: { facility: b.facility, date: isoDate(b.date), startHour: win.startHour, endHour: win.endHour, client: regular },
+              });
+              store.saveDeferred(this.deferred);
+            }
           } else {
             log.info(`[engine] ${regular}'s slot blocked on ${b.facility}, ${b.date.label} - no alert`);
           }
@@ -814,8 +825,10 @@ export class Engine {
     return taken;
   }
 
+  // Admin items held by quiet hours, on their own (the morning update is done
+  // or was missed). Lines waiting for the Admin notes stay.
   async flushAdminDeferred() {
-    const items = this.takeDeferred('admin');
+    const items = this.takeDeferred('admin', (d) => !d.wait);
     if (!items.length) return;
     const text = items.length === 1
       ? items[0].text
@@ -930,10 +943,22 @@ export class Engine {
     if (weekly) await this.sendWeekly(today, overnight);
     else await this.sendDaily(today, overnight);
     await this.sendFreeSlots(today);
-    await this.flushAdminDeferred();
-    await this.openSlotsDigest(today);
-    await this.renewals(today);
-    await this.umugandaHeadsUp(today);
+    await this.sendAdminNotes(today);
+  }
+
+  // The admin's one email of the morning: everything held for them, regular
+  // hours open on Ticqet, renewals, Umuganda, Regular Clients rows to fix.
+  async sendAdminNotes(today) {
+    const held = this.takeDeferred('admin');
+    const text = fmt.adminNotes({
+      overnight: held.filter((d) => d.text).map((d) => d.text.split('\n').slice(1).join(' ')),
+      blocks: held.filter((d) => d.block).map((d) => d.block),
+      open: this.openSlotItems(today),
+      renewals: this.renewalItems(today),
+      umuganda: this.umugandaItems(today),
+      rowProblems: this.cfg.regularProblems || [],
+    });
+    if (text) await this.send('admin-notes', text, recipients(this.cfg, 'admin'));
   }
 
   // Lines for the daily update's "Notes:" - notices from the Schedule Changes
@@ -1126,9 +1151,9 @@ export class Engine {
 
   // Regular clients' usual hours that are OPEN on Ticqet in the coming days.
   // Each open slot is reported once.
-  async openSlotsDigest(today) {
+  openSlotItems(today) {
     const ahead = this.settings.openSlotCheckDaysAhead ?? 7;
-    if (ahead <= 0) return;
+    if (ahead <= 0) return [];
     const items = [];
     for (const d of dateWindow(today, ahead)) {
       const date = dateOf(d);
@@ -1147,14 +1172,12 @@ export class Engine {
         }
       }
     }
-    if (!items.length) return;
-    this.saveJobs();
-    await this.adminAlert('open-regular-slots', fmt.openRegularSlots(items));
+    if (items.length) this.saveJobs();
+    return items;
   }
 
-  // Remind the admin before regular arrangements' Until dates - all that are
-  // due in one message.
-  async renewals(today) {
+  // Regular arrangements whose Until date is close - each told once.
+  renewalItems(today) {
     const before = this.settings.renewalReminderDaysBefore ?? 3;
     const groups = new Map(); // client + until -> rows
     for (const r of this.regulars) {
@@ -1166,7 +1189,7 @@ export class Engine {
       if (!groups.has(key)) groups.set(key, { client: r.client, until, daysLeft: left, rows: [] });
       groups.get(key).rows.push(r);
     }
-    if (!groups.size) return;
+    if (!groups.size) return [];
     const items = [];
     for (const [key, g] of groups) {
       this.jobs[key] = true;
@@ -1180,12 +1203,12 @@ export class Engine {
       items.push({ client: g.client, until: g.until, daysLeft: g.daysLeft, hours });
     }
     this.saveJobs();
-    await this.adminAlert('renewal', fmt.renewals(items));
+    return items;
   }
 
-  // Umuganda (last Saturday of the month): up to 3 days before, tell the admin
-  // about sessions booked during it, once.
-  async umugandaHeadsUp(today) {
+  // Umuganda (last Saturday of the month): up to 3 days before, the sessions
+  // booked during it, once. null if none.
+  umugandaItems(today) {
     for (let i = 1; i <= UMUGANDA_NOTICE_DAYS; i++) {
       const date = addDays(today, i);
       const u = this.umugandaOn(date);
@@ -1201,8 +1224,9 @@ export class Engine {
       if (!items.length) continue;
       this.jobs[key] = this.stamp();
       this.saveJobs();
-      await this.adminAlert('umuganda', fmt.umugandaHeadsUp(date, u, items));
+      return { date, span: u, items };
     }
+    return null;
   }
 
   // Car-free days (from the Schedule Changes tab): after the morning update, up
