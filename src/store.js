@@ -48,12 +48,36 @@ export function saveDeferred(list) {
   writeJson('deferred.json', list);
 }
 
+// --- new bookings waiting to be confirmed (on Ticqet for confirmMinutes) ---
+// id -> { facilityId, label, slots, since, created }
+export function loadHeld() {
+  return readJson('held.json', {});
+}
+export function saveHeld(held) {
+  writeJson('held.json', held);
+}
+
 // --- one-off jobs already done (morning update, digests, renewals, counters) ---
 export function loadJobMarks() {
   return readJson('jobs.json', {});
 }
 export function saveJobMarks(marks) {
   writeJson('jobs.json', marks);
+}
+
+// --- Played: one row per regular team's usual session (the weekly report reads it) ---
+export function appendPlayed(rows) {
+  if (!rows.length) return;
+  const dir = dataDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, 'played.jsonl'), rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+}
+export function loadPlayed() {
+  try {
+    return fs.readFileSync(path.join(dataDir(), 'played.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
 }
 
 // --- append-only booking log (for settling "did they book?" disputes) ---

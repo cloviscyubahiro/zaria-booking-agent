@@ -1,17 +1,22 @@
 // Apps Script stand-in for src/store.js (the build swaps it in): the same
 // functions, backed by Script Properties instead of files. Booking-log entries
-// are collected during the run and written to the "Bookings Log" sheet by main.js.
+// and Played rows are collected during the run and written to the "Bookings
+// Log" and "Played" tabs by main.js, which also hands in the Played tab's rows.
 
 import { bookingFromDoc } from '../../src/bookings.js';
 import { dayFromLabel } from '../../src/time.js';
 
 let props = null;
 const logEntries = [];
+let played = []; // the Played tab's recent rows, as read at the start of the run
+const playedNew = []; // rows recorded during the run
 
 // Called by main.js at the start of every run.
 export function begin(p) {
   props = p;
   logEntries.length = 0;
+  played = [];
+  playedNew.length = 0;
 }
 
 // --- bookings already processed, per facility and Ticqet date label ---
@@ -61,6 +66,14 @@ export function saveDeferred(list) {
   props.set('deferred', list);
 }
 
+// --- new bookings waiting to be confirmed (id -> { facilityId, label, slots, since, created }) ---
+export function loadHeld() {
+  return props.get('held', {});
+}
+export function saveHeld(held) {
+  props.set('held', held);
+}
+
 // --- one-off jobs done and daily counters ---
 export function loadJobMarks() {
   return props.get('jobs', {});
@@ -75,4 +88,18 @@ export function appendBookingLog(entry) {
 }
 export function takeBookingLog() {
   return logEntries.splice(0);
+}
+
+// --- Played rows: the tab's rows (setPlayed, by main.js) plus this run's ---
+export function setPlayed(rows) {
+  played = rows || [];
+}
+export function appendPlayed(rows) {
+  playedNew.push(...rows);
+}
+export function loadPlayed() {
+  return [...played, ...playedNew];
+}
+export function takePlayed() {
+  return playedNew.splice(0);
 }

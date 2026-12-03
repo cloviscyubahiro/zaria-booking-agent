@@ -28,5 +28,15 @@
     "type": "Monthly",
     "from": "2026-10-01",
     "until": "2026-12-31"
+  },
+  {
+    "client": "Example Team",
+    "facility": "Multi-Purpose Court",
+    "day": "Friday",
+    "start": "15:00",
+    "end": "17:00",
+    "type": "Books when coming",
+    "from": null,
+    "until": null
   }
 ]

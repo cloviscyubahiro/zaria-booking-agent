@@ -11,8 +11,9 @@ import { log } from './logger.js';
 import { WEEKDAYS, zoneSupported } from './time.js';
 import { KNOWN_FACILITIES, resolveFacility, sameName } from './facilities.js';
 import { cleanChanges } from './changes.js';
+import { regularKind } from './regulars.js';
 
-export { KNOWN_FACILITIES, resolveFacility };
+export { KNOWN_FACILITIES, resolveFacility, regularKind };
 
 // Every setting has a safe default, so an older settings.json never crashes the agent.
 export const DEFAULT_SETTINGS = {
@@ -32,7 +33,9 @@ export const DEFAULT_SETTINGS = {
   dailyUpdateTime: '06:30',
   weeklyOverviewDay: 'Monday',
   weeklyOverviewTime: '06:30',
-  attendantReminderMinutes: [60, 15],
+  // One reminder, 60 minutes before (the team asked for one). A second number
+  // (e.g. [60, 15]) brings back a second reminder, with its own column.
+  attendantReminderMinutes: [60],
   quietHours: { start: '23:00', end: '06:00' },
   technicalAlertAfterMinutes: 15,
   renewalReminderDaysBefore: 3,
@@ -52,6 +55,17 @@ export const DEFAULT_SETTINGS = {
   // The hours the facilities can be booked, for the free slots email (a
   // closing time of 00:00 = midnight).
   openingHours: { start: '08:00', end: '23:00' },
+  // A new booking is announced only once it has stayed on Ticqet this long:
+  // an unpaid hold that disappears sooner is never mentioned. 0 = at once.
+  confirmMinutes: 5,
+  // Booking emails go out straight away only for dates this close (2 = today
+  // and tomorrow); later dates are listed in the next morning update.
+  instantAlertDays: 2,
+  // The weekly report of the regular teams who played (for invoicing):
+  // who gets it (empty = off), and when.
+  weeklyReportTo: [],
+  weeklyReportDay: 'Monday',
+  weeklyReportTime: '08:00',
 };
 
 const CHANNEL_ALIASES = {
@@ -133,10 +147,28 @@ export function withDefaults(raw = {}) {
   for (const [label, v] of [
     ['dailyUpdateTime', s.dailyUpdateTime], ['weeklyOverviewTime', s.weeklyOverviewTime],
     ['quietHours.start', s.quietHours?.start], ['quietHours.end', s.quietHours?.end],
+    ['weeklyReportTime', s.weeklyReportTime],
   ]) {
     if (v != null && !HHMM.test(String(v))) problems.push(`${label} must be a 24-hour time like 06:30 (got "${v}").`);
   }
   if (!WEEKDAYS.includes(s.weeklyOverviewDay)) problems.push(`weeklyOverviewDay must be a weekday name (got "${s.weeklyOverviewDay}").`);
+  if (!WEEKDAYS.includes(s.weeklyReportDay)) problems.push(`weeklyReportDay must be a weekday name (got "${s.weeklyReportDay}").`);
+  const wholeIn = (v, lo, hi) => v !== null && v !== '' && Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi;
+  if (wholeIn(s.confirmMinutes, 0, 60)) s.confirmMinutes = Number(s.confirmMinutes);
+  else problems.push(`confirmMinutes must be a whole number of minutes from 0 to 60 (got "${s.confirmMinutes}").`);
+  if (wholeIn(s.instantAlertDays, 1, 14)) s.instantAlertDays = Number(s.instantAlertDays);
+  else problems.push(`instantAlertDays must be a whole number of days from 1 to 14 (got "${s.instantAlertDays}").`);
+  // "a@x.rw; B@x.rw," -> ['a@x.rw', 'b@x.rw']. A typo is a mistake, never dropped quietly.
+  const reportTo = [];
+  for (const part of String([].concat(s.weeklyReportTo ?? []).join(',')).split(/[\s,;]+/).filter(Boolean)) {
+    try {
+      const email = normalizeEmail(part);
+      if (!reportTo.includes(email)) reportTo.push(email);
+    } catch (e) {
+      problems.push(`Weekly report to: ${e.message}`);
+    }
+  }
+  s.weeklyReportTo = reportTo;
   const mins = [...new Set((s.attendantReminderMinutes || []).map(Number))].filter((n) => Number.isInteger(n) && n > 0);
   s.attendantReminderMinutes = mins.sort((a, b) => b - a);
 
@@ -202,7 +234,7 @@ export function cleanRegulars(rows, facilities = null) {
       if (f) facility = f.name;
       else log.warn(`[config] ${where}: facility "${facility}" is not one of the watched facilities.`);
     }
-    out.push({ ...r, facility, from: iso(r.from), until: iso(r.until) });
+    out.push({ ...r, facility, kind: regularKind(r.type), from: iso(r.from), until: iso(r.until) });
   }
   return out;
 }

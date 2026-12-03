@@ -11,6 +11,15 @@
 import { WEEKDAYS, hhmmToMinutes, isoDate } from './time.js';
 import { sameName } from './facilities.js';
 
+// The Type column: "Monthly" (blocked on Ticqet for the month) or "Books when
+// coming" (booked on Ticqet when they confirm). Empty or anything else is
+// Monthly; a Type with "when", "request" or "call" in it books when coming.
+export function regularKind(type) {
+  return /when|request|call/i.test(String(type ?? '')) ? 'on-request' : 'monthly';
+}
+
+const kindOfRow = (r) => r.kind || regularKind(r.type);
+
 // Is a regular arrangement active on a given calendar date?
 // `from`/`until` are "YYYY-MM-DD" strings or null (null = open-ended).
 function activeOn(regular, y, m, d) {
@@ -34,10 +43,18 @@ export function baseRegularsForDate(regulars, date, facilityName) {
       endHour: Math.floor(hhmmToMinutes(r.end) / 60),
       until: r.until || null,
       type: r.type || null,
+      kind: kindOfRow(r),
     }));
 }
 
 const sameClient = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+// How a client books, from any of their rows (an extra session somewhere else
+// books the same way); Monthly if they have none.
+function kindOfClient(regulars, client) {
+  const r = regulars.find((x) => sameClient(x.client, client));
+  return r ? kindOfRow(r) : 'monthly';
+}
 
 // A date's plan for one facility, with the schedule changes for that date:
 //   windows: where regular clients play  [{ client, startHour, endHour, change? }]
@@ -70,6 +87,7 @@ export function planForDate(regulars, date, facilityName, changes = []) {
         endHour: c.endHour,
         until: mine.length ? mine[0].until : null,
         type: mine.length ? mine[0].type : null,
+        kind: mine.length ? mine[0].kind : kindOfClient(regulars, c.client),
         change: { kind: 'moved', reason: c.reason, from: mine.map((w) => ({ startHour: w.startHour, endHour: w.endHour })) },
       });
     }
@@ -108,10 +126,12 @@ export function matchRegular(booking, regulars, date, facilityName, changes = []
 // Regular slots that are NOT booked on Ticqet for a date — i.e. the regular's
 // hour is showing as available. That is a lapse/clash worth flagging: someone
 // could book over it, or the arrangement quietly ended. `bookedSlots` is the
-// Set of hour-slots currently taken on Ticqet for that date.
+// Set of hour-slots currently taken on Ticqet for that date. Teams who book
+// when coming are never listed: their hours are open until they book.
 export function lapsedRegularHours(regulars, date, facilityName, bookedSlots, changes = []) {
   const out = [];
   for (const r of regularsForDate(regulars, date, facilityName, changes)) {
+    if (r.kind === 'on-request') continue;
     const openHours = [];
     for (let h = r.startHour; h < r.endHour; h++) {
       if (!bookedSlots.has(h)) openHours.push(h);

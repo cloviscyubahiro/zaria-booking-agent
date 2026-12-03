@@ -1,6 +1,6 @@
 # Zaria Court booking agent
 
-Watches Zaria Court's schedules on [Ticqet](https://ticqet.rw) around the clock - the **Multi-Purpose Court** and the **5-a-side Pitches A and B** - and keeps the team informed: new bookings, cancellations, a morning update, reminders for the attendants who open the facilities, a notice the day before an event, and one-off schedule changes from the admin (car-free day, Umuganda).
+Watches Zaria Court's schedules on [Ticqet](https://ticqet.rw) around the clock - the **Multi-Purpose Court** and the **5-a-side Pitches A and B** - and keeps the team informed: new bookings, cancellations, a morning update, reminders for the attendants who open the facilities, a notice the day before an event, and one-off schedule changes from the admin (car-free day, Umuganda). Every Monday it sends finance a report of the regular teams who played the week before.
 
 Two ways to run it:
 
@@ -18,7 +18,7 @@ Everything lives in one Google Sheet owned by a Google account (best: a Gmail ac
 ```powershell
 npm ci
 npm run build:apps-script          # writes apps-script/dist/Code.gs
-Get-Content apps-script\dist\Code.gs -Raw | Set-Clipboard    # copies it
+Get-Content apps-script\dist\Code.gs -Raw -Encoding UTF8 | Set-Clipboard    # copies it
 ```
 
 The build pre-fills the new tabs with the regular clients, the contacts' names and roles (never phone numbers) and any schedule changes from `config/`, so `dist/` stays out of git.
@@ -37,11 +37,22 @@ Ask the team to turn on notifications for that email address, and to mark the fi
 
 | Tab | What it is |
 |---|---|
-| Status | Last check, whether Ticqet can be read, emails sent and left today, event days ahead, mistakes in the sheet |
+| Status | Last check, whether Ticqet can be read, emails sent and left today, the weekly report (last sent, next), event days ahead, mistakes in the sheet, things to check |
 | Schedule Changes | One-off changes the admin tells the agent about (see below) |
 | Bookings Log | Every booking the agent sees, per facility, with when it was created on Ticqet. Settles "did they book online?" questions |
-| Contacts, Regular Clients, Settings, Facilities | What the team edits. Changes apply at the next check |
+| Played | One row per regular team's usual session, written each night: Played = Yes when their slot was booked on Ticqet. The weekly report counts the Yes rows (see below) |
+| Contacts, Regular Clients, Settings, Facilities | What the team edits. Changes apply at the next check. Regular Clients has an **Agent status** column saying how the agent read each row |
 | Preview | What would have been sent while Channel is *Preview* |
+
+Settings rows added in December 2026 (the agent adds them to an older sheet, with these values):
+
+| Settings row | Default | What it does |
+|---|---|---|
+| Announce a new booking after (minutes) | 5 | A new booking is emailed only after it has stayed on Ticqet this long. If it disappears first (an unpaid hold), nobody is told. 0 = straight away |
+| Email bookings straight away for the next (days) | 2 | 2 = today and tomorrow. Bookings further ahead are listed in the next morning update |
+| Weekly report to | (from `config/settings.json`) | Who gets the Monday report, for invoicing. Several addresses: separate them with commas. Empty = no report |
+| Weekly report day | Monday | The report covers the 7 days before this day |
+| Weekly report time | 08:00 | 24-hour time |
 
 **Facilities:** every facility with *Watch = Yes* and a Ticqet ID is watched (the ID is the code at the end of the facility's link on ticqet.rw). Once a day the agent checks that each ID belongs to the facility named next to it. When a facility is added, its bookings already on Ticqet are noted quietly and everyone gets one email saying it is now covered.
 
@@ -49,7 +60,22 @@ If the sheet has a mistake (say, a mistyped email), the agent keeps using the la
 
 **Updating the script:** rebuild, open *Extensions > Apps Script*, replace all of `Code.gs` with the new file, save. Nothing else: the tabs, the timer and the agent's memory stay. At its next check the agent adds what an older sheet lacks (new tabs, columns and settings rows, the pitches' Ticqet IDs, the regular clients of a facility that has none yet) without touching what the team typed.
 
-**Timetable changes:** list them in `config/regular-fixes.json` (change a row's hours, remove a row, or add one; see the file for the format) and rebuild. After the paste, the agent makes each change on the Regular Clients tab once, only where the old values are still there, and lists what it did on the Status tab ("Last changes the agent made to this sheet").
+**Timetable changes:** list them in `config/regular-fixes.json` (change a row's hours, remove a row, add one, or clear From/Until dates at some facilities; see the file for the format) and rebuild. After the paste, the agent makes each change on the Regular Clients tab once, only where the old values are still there, and lists what it did on the Status tab ("Last changes the agent made to this sheet").
+
+### Regular teams: adding one, the Played tab and the weekly report
+
+**To add a team**, add a row on the **Regular Clients** tab: Client, Facility, Day, Start, End (times like 19:00), and Type:
+
+- **Monthly**: Zaria blocks their hours on Ticqet for the month.
+- **Books when coming**: they confirm, and are booked on Ticqet, when they are coming (for example Horizon, the day before).
+
+Leave From and Until empty unless the team starts later or stops. One row per day the team plays. After a few minutes (the next check), look at the row's **Agent status**: *OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report.* If the row has a mistake (say, End before Start), the Agent status says what is wrong, the row is not used until it is fixed, and the admin notes list it each morning. A mistake in one row never affects the other rows.
+
+A regular team's booking is never announced, whatever its Type: the team is named in the morning update and in the attendants' reminder. Only Monthly teams are in the admin's "Regular hours not booked on Ticqet" note.
+
+**Played tab:** each night, just after midnight, the agent writes one row per regular team's usual session of the day just ended. Played is *Yes* when their slot was booked on Ticqet, with the hours booked; *No* with the reason otherwise (not booked, an event, cancelled on Schedule Changes). Before the Monday report, change Played to *No* if a team did not come, or to *Yes* if they played without a booking.
+
+**Weekly report:** every Monday at 8:00 the people in *Weekly report to* (Settings) get the regular teams who played the Monday to Sunday before, from the Played tab: per team, the sessions and hours, by facility, with the dates. It also lists the teams with no session that week, and the days with usual sessions that have no Played row ("Not recorded", with the teams who usually play then: they may have played, so they are not listed as having no session). The first report after this update has a few such days, from before the update: type their rows on the Played tab before Monday 8:00, or fix the tab afterwards and resend. To correct a report, fix the Played tab, then *Zaria Agent > Send the weekly report again*.
 
 ### Schedule changes: car-free day, Umuganda, a team not coming, a booking made by mistake
 
@@ -82,19 +108,21 @@ One row per change on the **Schedule Changes** tab:
 
 | Message | When | Who (Contacts sheet column) |
 |---|---|---|
-| New booking / cancelled / changed | About 1-2 minutes after it happens on Ticqet (within 5 minutes for the email version), naming the facility. Between 11 PM and 6 AM it waits and is added to the morning update. | New booking alerts = Yes |
-| Daily update | Every morning at 6:30: each facility's sessions, schedule changes, Umuganda, car-free day | Daily & weekly updates = Yes |
+| New booking / cancelled / changed | A new booking is announced only once it has stayed on Ticqet 5 minutes (*Settings*), so an unpaid hold that disappears is never mentioned: in the email version, 5-10 minutes after it is made. Only bookings for **today and tomorrow** are emailed straight away; later dates are listed under "New since yesterday:" in the next morning update. A regular team's booking is never announced. Between 11 PM and 6 AM everything waits for the morning update | New booking alerts = Yes |
+| Daily update | Every morning at 6:30: each facility's sessions (regular teams by name), schedule changes, Umuganda, car-free day, and "New since yesterday:" | Daily & weekly updates = Yes |
 | Weekly overview | Monday 6:30, instead of that day's daily update | Daily & weekly updates = Yes |
-| Reminders | 60 and 15 minutes before every session, Ticqet or regular client. Sessions starting at the same time (say both pitches at 6 PM) share one email. On an event day: one "Event today" email instead, 60 minutes before the event | Reminder 1 (60 min) / Reminder 2 (15 min) = Yes; an older "Attendant reminders" column means both |
-| Last-minute booking | A booking that starts within the hour: one message instead of the reminders | Either reminder = Yes |
-| Event day | The day before an event or setup (one booking of 6+ hours), with the teams to call; also when such a booking is made | New booking alerts = Yes, and Admin alerts = Yes |
+| Reminder | **One**, 60 minutes before every session, Ticqet or regular team (named), asking for the facility to be ready 15 minutes before the start. Sessions starting at the same time (say both pitches at 6 PM) share one email. On an event day: one "Event today" email instead, 60 minutes before the event. A second reminder comes back if *Attendant reminder 2 (minutes before)* is filled in (*Settings*) | Reminder 1 or Reminder 2 = Yes (with two reminders, each column gets its own); an older "Attendant reminders" column means both |
+| Last-minute booking | A booking that starts within the hour: one message instead of the reminder | Either reminder = Yes |
+| Event day | The day before an event or setup (one booking of 6+ hours), with the teams to call; also when such a booking is made for today or tomorrow (later dates: a line in the morning update) | New booking alerts = Yes, and Admin alerts = Yes |
 | Schedule change | When the admin ticks *Email everyone* on the Schedule Changes tab | Everyone |
-| Free slots | Every morning (with the daily update): for each facility, the hours still free today and the next 6 days, within the opening hours (*Settings*, "Free slots: opening hours", 8 AM-11 PM). Not free: hours booked on Ticqet, a regular client's usual hours (even if not blocked on Ticqet), Umuganda | Free slots = Yes (for the people who offer clients playing time) |
-| Admin alerts | A booking for part of a regular client's slot, or overlapping it (possible double-booking), or for exactly a regular slot the morning note said was open; regular hours still open on Ticqet (each morning); renewals 3 days before Until dates (one email); sessions booked during Umuganda or a car-free day (3 days before); Ticqet unreadable for 15 min (and when it's back); a mistake in the sheet or a wrong Ticqet ID | Admin alerts = Yes |
+| Free slots | Every morning (with the daily update): a timetable per facility, hours down the side and today plus the next 6 days across, with **Free** in every free hour within the opening hours (*Settings*, "Free slots: opening hours", 8 AM-11 PM). Not free: hours booked on Ticqet, a regular team's usual hours (even if not blocked on Ticqet), Umuganda | Free slots = Yes (for the people who offer clients playing time) |
+| Admin notes | **One** email after the morning update, with only the parts that have something: what was held overnight, exact blocks for later dates of slots that were listed as open ("check these were your blocks"), Monthly teams' hours not booked on Ticqet (next 7 days), renewals due, sessions during Umuganda, Regular Clients rows with a mistake | Admin alerts = Yes |
+| Admin alerts | Straight away: a booking for part of a regular team's slot, or overlapping it (possible double-booking); exactly a regular slot the morning note said was open, for today or tomorrow; many bookings gone at once; sessions during a car-free day; Ticqet unreadable for 15 min (and when it's back); a mistake on the Settings, Contacts or Facilities tab or a wrong Ticqet ID; the daily message cap | Admin alerts = Yes |
+| Weekly report | Monday 8:00 (*Settings*): the regular teams who played the week before, from the Played tab | The *Weekly report to* addresses (*Settings*) |
 
-Regular clients (booked directly with Zaria) are never announced as new bookings; they appear by name in the updates and reminders. A Ticqet booking that is exactly a regular client's usual hours is Zaria blocking the slot for them, so it is logged without a message.
+Regular teams (booked directly with Zaria) are never announced as new bookings; they appear by name in the updates and reminders. A Ticqet booking inside a regular team's usual hours is Zaria blocking the slot for them, so it is logged without a message.
 
-**Ticqet decides who plays.** A regular client is in the team's updates and reminders only when their hours are blocked on Ticqet (all or part of them), or when a Schedule Changes row moves them to new hours that date. If none of their usual hours are booked on Ticqet, the team is not told about them: the admin's morning note "Regular hours not booked on Ticqet" lists them instead. So a Regular Clients row that is out of date (a team whose hours changed, or who stopped) never reaches the team. Clients who book only when they ask (for example a team that emails for a Friday slot when they are free) do not belong on Regular Clients: their Ticqet booking is announced like any other.
+**Ticqet decides who plays.** A regular client is in the team's updates and reminders only when their hours are blocked on Ticqet (all or part of them), or when a Schedule Changes row moves them to new hours that date. If none of their usual hours are booked on Ticqet, the team is not told about them: the admin's morning note "Regular hours not booked on Ticqet" lists them instead. So a Regular Clients row that is out of date (a team whose hours changed, or who stopped) never reaches the team. Teams who book only when they are coming go on Regular Clients with Type *Books when coming*: their booking is silent too, they are named in the reminder, and they are left out of the "not booked on Ticqet" note.
 
 ## Quick start (Ubuntu server)
 
@@ -212,7 +240,7 @@ grep "Monday 05 October 2026" data/bookings-log.jsonl
 ## How it works
 
 - **Live connection to Ticqet.** Ticqet runs on Google Firebase. The agent listens to the court's schedule for the next 60 days the same way the Ticqet website does, so changes arrive within seconds and Ticqet's servers are barely loaded. Every 5 minutes it double-checks the connection against the server.
-- **No false alarms.** It waits 60 seconds after a change before alerting (Ticqet sometimes rewrites a booking record), records existing bookings silently when it first sees a date, and ignores data shown while offline - so a network drop can never look like "all bookings cancelled".
+- **No false alarms.** It waits 60 seconds after a change before alerting (Ticqet sometimes rewrites a booking record), announces a new booking only once it has stayed on Ticqet 5 minutes (an unpaid hold that disappears is logged as "Gone before it was confirmed - nobody told"), records existing bookings silently when it first sees a date, and ignores data shown while offline - so a network drop can never look like "all bookings cancelled".
 - **Safety limits.** If many bookings vanish at once, only the admin is told (more likely a Ticqet glitch than real cancellations). Many new bookings at once become one summary. A daily message cap (300 on the server, 90 for the email version) stops runaway costs; booking alerts pause first, a third of the way before it, so reminders and updates still go out. If Ticqet can't be read for 15 minutes, the admin is told.
 - **Remembers across restarts** in `data/`: what it has seen and sent, and alerts held overnight.
 
@@ -222,7 +250,7 @@ grep "Monday 05 October 2026" data/bookings-log.jsonl
 | `apps-script/` | The free Google version: `src/` (reading Ticqet over HTTPS, the sheet and its upgrades, Gmail) and `build.mjs`, which bundles it with `src/` into one `Code.gs` |
 | `tools/` | `npm run config` (workbook to config) and `npm run send-test` |
 | `config/` | `*.example.*` files are committed; your real workbook and JSON files (including `schedule-changes.json`) stay on the server only |
-| `test/` | 122 offline tests, including the Google version run against fake Google services and the upgrade of an existing sheet: `npm test` |
+| `test/` | 211 offline tests, including the Google version run against fake Google services and the upgrade of an existing sheet: `npm test` |
 
 ## Troubleshooting
 

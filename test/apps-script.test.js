@@ -30,6 +30,7 @@ class FakeSheet {
   constructor(name) {
     this.name = name;
     this.cells = []; // rows of values
+    this.validations = []; // { row, col, numRows, numCols, rule } per setDataValidation
   }
   getName() { return this.name; }
   getMaxColumns() { return 26; } // a new Google Sheet tab has columns A-Z
@@ -57,6 +58,10 @@ class FakeSheet {
       },
       insertCheckboxes() {
         for (let i = 0; i < numRows; i++) for (let j = 0; j < numCols; j++) if (sheet.get(row + i, col + j) === '') sheet.set(row + i, col + j, false);
+        return this;
+      },
+      setDataValidation(rule) {
+        sheet.validations.push({ row, col, numRows, numCols, rule });
         return this;
       },
     });
@@ -166,7 +171,16 @@ function makeGoogle(startIso) {
     console: { log: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`), error: (m) => logs.push(`ERROR ${m}`) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
-      newDataValidation: () => chainable({}),
+      // A drop-down list is recorded ({ list, allowInvalid }); other rules are ignored.
+      newDataValidation: () => {
+        const rule = {};
+        const builder = chainable({
+          requireValueInList(values) { rule.list = values; return builder; },
+          setAllowInvalid(v) { rule.allowInvalid = v; return builder; },
+          build() { return rule; },
+        });
+        return builder;
+      },
       getUi: () => chainable({}),
     },
     PropertiesService: {
@@ -240,10 +254,11 @@ function goLive(g, channel = 'Email') {
 
 const to = (msgs) => msgs.map((m) => m.to).sort();
 
-test('Code.gs runs in a plain JavaScript context and exposes only the four entry points', () => {
+test('Code.gs runs in a plain JavaScript context and exposes only the five entry points', () => {
   const g = makeGoogle('2026-10-07T08:00:00Z');
   vm.runInContext(code, g.context);
-  for (const fn of ['setup', 'runAgent', 'sendTestEmail', 'onOpen']) assert.equal(typeof g.context[fn], 'function', fn);
+  for (const fn of ['setup', 'runAgent', 'sendTestEmail', 'onOpen', 'sendWeeklyReportNow']) assert.equal(typeof g.context[fn], 'function', fn);
+  assert.match(code, /addItem\(["']Send the weekly report again["'], ["']sendWeeklyReportNow["']\)/, 'in the Zaria Agent menu');
   assert.match(code, /@OnlyCurrentDoc/);
   assert.doesNotMatch(code, /\brequire\(|\bprocess\.|setTimeout|setInterval/, 'no Node-only features');
   assert.doesNotMatch(code, /07\d{8}/, 'no phone numbers in the built file');
@@ -258,7 +273,7 @@ test('setup creates the tabs and the 5-minute timer; the first check is silent',
   await g.run('setup');
 
   assert.deepEqual(g.ss.getSheets().map((s) => s.getName()),
-    ['Status', 'Schedule Changes', 'Bookings Log', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview'], 'Sheet1 removed');
+    ['Status', 'Schedule Changes', 'Bookings Log', 'Played', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview'], 'Sheet1 removed');
   assert.deepEqual(g.triggers, [{ fn: 'runAgent', minutes: 5 }]);
   assert.equal(g.sent.length, 0, 'nothing emailed: channel is Preview and no emails are filled in yet');
 
@@ -268,11 +283,16 @@ test('setup creates the tabs and the 5-minute timer; the first check is silent',
   assert.equal(contacts[3][8], 'Free slots');
   assert.deepEqual(contacts[5].slice(0, 7), ['Alex', 'Attendant', '', true, true, true, true]);
   assert.equal(g.sheet('Settings').get(g.sheet('Settings').find('Channel'), 2), 'Preview');
-  assert.deepEqual(g.sheet('Settings').rows().slice(-4).map((r) => r.slice(0, 2)), [
+  assert.deepEqual(g.sheet('Settings').rows().slice(-9).map((r) => r.slice(0, 2)), [
     ['Event day: one booking of at least (hours)', '6'],
     ['Umuganda (last Saturday of the month)', '08:00-11:00'],
     ['Car-free day hours', '07:00-10:00'],
     ['Free slots: opening hours', '08:00-23:00'],
+    ['Announce a new booking after (minutes)', '5'],
+    ['Email bookings straight away for the next (days)', '2'],
+    ['Weekly report to', ''],
+    ['Weekly report day', 'Monday'],
+    ['Weekly report time', '08:00'],
   ]);
   assert.deepEqual(g.sheet('Facilities').rows().slice(3).map((r) => r.slice(0, 3)), [
     ['Multi-Purpose Court', COURT, 'Yes'],
@@ -346,27 +366,39 @@ test('preview, then email: welcome, new booking, nothing twice, reminders, Ticqe
   assert.match(welcome.htmlBody, /#093254/);
   g.clearSent();
 
-  // A new online booking reaches the team (not the admin) at the next check.
-  g.ticqet.add('Friday 09 October 2026', 'new1', ['10', '11'], '2026-10-07T08:12:30.5Z');
+  // A new online booking reaches the team (not the admin) once it has stayed
+  // on Ticqet for 5 minutes: not at the check right after it was made.
+  g.ticqet.add('Thursday 08 October 2026', 'new1', ['10', '11'], '2026-10-07T08:12:30.5Z');
   g.at('2026-10-07T08:15:00Z');
   await g.run('runAgent');
-  assert.deepEqual(to(g.sent), ['alex@gmail.com', 'jimmy@zaria.rw']);
-  assert.equal(g.sent[0].subject, 'New booking: Multi-Purpose Court, Fri 9 Oct, 10:00 AM-12:00 PM (2 hrs)');
-  const last = g.sheet('Bookings Log').rows().at(-1);
-  assert.deepEqual(last.slice(1, 9), ['New booking', 'Multi-Purpose Court', 'Fri 9 Oct 2026', '10:00 AM-12:00 PM', 2, '', '2026-10-07 10:12', 'new1']);
-  g.clearSent();
-
-  // ... and one on a pitch says so.
-  g.ticqet.add('Friday 16 October 2026', 'p1', ['16', '17'], '2026-10-07T08:16:00Z', PITCH_B);
+  assert.equal(g.sent.length, 0, 'made 2.5 minutes ago: not announced yet');
   g.at('2026-10-07T08:20:00Z');
   await g.run('runAgent');
-  assert.equal(g.sent[0].subject, 'New booking: 5-a-side Pitch B, Fri 16 Oct, 4:00-6:00 PM (2 hrs)');
+  assert.deepEqual(to(g.sent), ['alex@gmail.com', 'jimmy@zaria.rw']);
+  assert.equal(g.sent[0].subject, 'Online booking: Multi-Purpose Court, tomorrow 10:00 AM-12:00 PM (2 hrs)');
+  const last = g.sheet('Bookings Log').rows().at(-1);
+  assert.deepEqual(last.slice(1, 9), ['New booking', 'Multi-Purpose Court', 'Thu 8 Oct 2026', '10:00 AM-12:00 PM', 2, '', '2026-10-07 10:12', 'new1']);
+  g.clearSent();
+
+  // ... and one on a pitch says so. A hold gone within 5 minutes is never emailed.
+  g.ticqet.add('Thursday 08 October 2026', 'p1', ['20', '21'], '2026-10-07T08:21:00Z', PITCH_B);
+  g.ticqet.add('Thursday 08 October 2026', 'flash', ['10', '11'], '2026-10-07T08:22:00Z', PITCH_B);
+  g.at('2026-10-07T08:25:00Z');
+  await g.run('runAgent');
+  assert.equal(g.sent.length, 0);
+  g.ticqet.remove('Thursday 08 October 2026', 'flash', PITCH_B);
+  g.at('2026-10-07T08:30:00Z');
+  await g.run('runAgent');
+  assert.equal(g.sent[0].subject, 'Online booking: 5-a-side Pitch B, tomorrow 8:00-10:00 PM (2 hrs)');
+  assert.ok(g.sent.every((m) => !/10:00 AM/.test(m.subject)), 'the hold that disappeared is never emailed');
+  const gone = g.sheet('Bookings Log').rows().find((r) => r[8] === 'flash');
+  assert.deepEqual(gone.slice(1, 9), ['Gone before it was confirmed - nobody told', '5-a-side Pitch B', 'Thu 8 Oct 2026', '10:00 AM-12:00 PM', 2, '', '2026-10-07 10:22', 'flash']);
   g.clearSent();
 
   // The next checks remember what was already sent.
-  g.at('2026-10-07T08:25:00Z');
+  g.at('2026-10-07T08:35:00Z');
   await g.run('runAgent');
-  g.at('2026-10-07T08:30:00Z');
+  g.at('2026-10-07T08:40:00Z');
   await g.run('runAgent');
   assert.equal(g.sent.length, 0, 'nothing twice');
 
@@ -378,8 +410,7 @@ test('preview, then email: welcome, new booking, nothing twice, reminders, Ticqe
   const reminders = g.sent.filter((m) => /Reminder|Starts in/.test(m.subject));
   assert.deepEqual(reminders.map((m) => [m.to, m.subject.split(':')[0]]), [
     ['alex@gmail.com', 'Reminder'],
-    ['alex@gmail.com', 'Starts in 15 min'],
-  ], 'each reminder once, to the attendant only');
+  ], 'one reminder, once, to the attendant only');
   g.clearSent();
 
   // Ticqet stops answering: the admin hears once, after 15 minutes, and again when it is back.
@@ -406,13 +437,13 @@ test('a mistake in the sheet keeps the last good settings and tells the admin on
   g.clearSent();
 
   g.sheet('Contacts').set(6, 3, 'alex@gmail'); // a typo
-  g.ticqet.add('Friday 09 October 2026', 'b2', ['15']);
+  g.ticqet.add('Thursday 08 October 2026', 'b2', ['15']);
   g.at('2026-10-07T08:10:00Z');
   await g.run('runAgent');
   const problem = g.sent.find((m) => m.subject === 'Settings problem');
   assert.equal(problem.to, 'clovis@gmail.com');
   assert.match(problem.body, /Contacts row 6: "alex@gmail" is not a valid email address/);
-  assert.ok(g.sent.some((m) => m.to === 'alex@gmail.com' && /^New booking/.test(m.subject)), 'alerts continue with the last good settings');
+  assert.ok(g.sent.some((m) => m.to === 'alex@gmail.com' && /^Online booking/.test(m.subject)), 'alerts continue with the last good settings');
   assert.match(g.status()['Mistakes in the sheet'], /row 6/);
 
   g.clearSent();
@@ -459,7 +490,8 @@ test('a sheet made before the split gets Reminder 1 and Reminder 2 columns, with
   assert.deepEqual(sh.rows()[6].slice(5), [false, false, true, false], 'Admin alerts moved one column right, still ticked');
   assert.equal(sh.rows()[4][8], true, 'Free slots ticked for Jimmy, as the build says');
 
-  // The team then moves the 60-min reminder to Jimmy, and keeps Alex on the 15-min one.
+  // The team then ticks Jimmy for Reminder 1 and keeps Alex on Reminder 2 only.
+  // With one reminder (60 min), everyone ticked in either column gets it.
   sh.set(5, 6, true);
   sh.set(6, 6, false);
   g.clearSent();
@@ -469,7 +501,7 @@ test('a sheet made before the split gets Reminder 1 and Reminder 2 columns, with
   }
   assert.deepEqual(g.sent.filter((m) => /^(Reminder|Starts in)/.test(m.subject)).map((m) => [m.to, m.subject.split(':')[0]]), [
     ['jimmy@zaria.rw', 'Reminder'],
-    ['alex@gmail.com', 'Starts in 15 min'],
+    ['alex@gmail.com', 'Reminder'],
   ]);
 });
 
@@ -557,18 +589,23 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
   // The sheet: pitch IDs filled in, new settings rows, a Facility column, the
   // pitches' timetable, and the Schedule Changes tab - nothing typed was lost.
   assert.deepEqual(g.ss.getSheets().map((s) => s.getName()),
-    ['Status', 'Schedule Changes', 'Bookings Log', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview']);
+    ['Status', 'Schedule Changes', 'Bookings Log', 'Played', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview']);
   assert.deepEqual(g.sheet('Facilities').rows().slice(3).map((r) => r.slice(0, 4)), [
     ['Multi-Purpose Court', COURT, 'Yes', ''],
     ['5-a-side Pitch A', PITCH_A, 'Yes', ''],
     ['5-a-side Pitch B', PITCH_B, 'Yes', ''],
   ]);
   assert.match(g.sheet('Facilities').get(2, 1), /^Every facility with Watch = Yes is watched/);
-  assert.deepEqual(g.sheet('Settings').rows().slice(-4).map((r) => r.slice(0, 2)), [
+  assert.deepEqual(g.sheet('Settings').rows().slice(-9).map((r) => r.slice(0, 2)), [
     ['Event day: one booking of at least (hours)', '6'],
     ['Umuganda (last Saturday of the month)', '08:00-11:00'],
     ['Car-free day hours', '07:00-10:00'],
     ['Free slots: opening hours', '08:00-23:00'],
+    ['Announce a new booking after (minutes)', '5'],
+    ['Email bookings straight away for the next (days)', '2'],
+    ['Weekly report to', ''],
+    ['Weekly report day', 'Monday'],
+    ['Weekly report time', '08:00'],
   ]);
   assert.equal(g.sheet('Settings').get(4, 2), 'Email', 'the channel is kept');
   const log = g.sheet('Bookings Log').rows();
@@ -593,8 +630,9 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
     ['Already on Ticqet', '5-a-side Pitch B', '6:00-8:00 PM', ''],
   ]);
 
-  // The emails: everyone hears the pitches are now covered; the team and the
-  // admin get tomorrow's event with the team to call. Nothing else.
+  // The emails: everyone hears the pitches are now covered and what changed in
+  // the emails; the team and the admin get tomorrow's event with the team to
+  // call. Nothing else.
   assert.deepEqual(to(g.sent.filter((m) => m.subject === 'Now also watching 5-a-side Pitch A and 5-a-side Pitch B')), EVERYONE);
   const event = g.sent.filter((m) => /^Event tomorrow/.test(m.subject));
   assert.deepEqual(to(event), ['alex@gmail.com', 'clovis@gmail.com', 'jimmy@zaria.rw']);
@@ -606,7 +644,8 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
   assert.deepEqual(to(today), ['alex@gmail.com', 'jimmy@zaria.rw']);
   assert.equal(today[0].subject, 'Event today, Sat 10 Oct: Multi-Purpose Court is booked 7:00 AM-12:00 AM for an event or setup');
   assert.match(today[0].body, /It has started - please make sure it is open\./);
-  assert.equal(g.sent.length, 8);
+  assert.deepEqual(to(g.sent.filter((m) => m.subject === 'Booking emails have changed')), EVERYONE);
+  assert.equal(g.sent.length, 11);
   assert.equal(g.sheet('Schedule Changes').get(5, 7), 'OK: LOCAL CHAMPIONS play 12:00-2:00 PM instead of 8:00-10:00 AM, at 5-a-side Pitch A and 5-a-side Pitch B. Not emailed (tick Email everyone to send it).');
   g.clearSent();
 
@@ -627,7 +666,7 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
     await g.run('runAgent');
   }
   const reminders = g.sent.filter((m) => /^Reminder/.test(m.subject));
-  assert.deepEqual(reminders.map((m) => m.to), ['jimmy@zaria.rw'], 'Reminder 1 is Jimmy\'s');
+  assert.deepEqual(reminders.map((m) => m.to), ['jimmy@zaria.rw', 'alex@gmail.com'], 'one reminder: Jimmy (Reminder 1) and Alex (Reminder 2)');
   assert.equal(reminders[0].subject, 'Reminder: Today 12:00 PM: 5-a-side Pitch A and 5-a-side Pitch B');
   assert.match(reminders[0].body, /5-a-side Pitch A, 12:00-2:00 PM: LOCAL CHAMPIONS \(regular client\) - moved from 8:00-10:00 AM \(Car-free day\)\./);
   assert.ok(!g.sent.some((m) => /8:00-10:00 AM: LOCAL CHAMPIONS/.test(m.body)), 'nothing for the usual morning hours');
@@ -694,6 +733,21 @@ test('the build pre-fills names and emails from config/, never phone numbers', (
   assert.deepEqual(d.contacts.map((c) => [c.name, c.email]), [['Clovis', 'boss@example.com'], ['Alex', '']]);
   assert.doesNotMatch(JSON.stringify(d), /0788/, 'no phone numbers');
   assert.deepEqual(d.changes, [{ date: '2026-10-10', facility: '', client: 'Local Champions', newTime: '12:00-14:00', reason: 'Car-free day', email: false }]);
+  assert.equal(d.weeklyReportTo, '', 'no report address in the local settings: none in the build');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ weeklyReportTo: 'finance@example.com' }));
+  assert.equal(localDefaults(dir).weeklyReportTo, 'finance@example.com');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ weeklyReportTo: ['finance@example.com', 'boss@example.com'] }));
+  assert.equal(localDefaults(dir).weeklyReportTo, 'finance@example.com, boss@example.com');
+});
+
+test('the report address from the build fills the new "Weekly report to" row of an existing sheet', async () => {
+  const g = makeGoogle('2026-10-10T07:00:00Z');
+  vm.runInContext(await buildAppsScript({ defaults: { ...DEFAULTS, weeklyReportTo: 'finance@example.com' }, write: false }), g.context);
+  courtOnlySheet(g);
+  await g.run('runAgent');
+  const settings = g.sheet('Settings');
+  assert.equal(settings.get(settings.find('Weekly report to'), 2), 'finance@example.com');
+  assert.equal(g.status()['Mistakes in the sheet'], 'None');
 });
 
 test('the test email goes to the admin and to whoever runs it', async () => {
@@ -750,4 +804,228 @@ test('timetable changes from the build are made on the Regular Clients tab once,
   g.at('2026-10-19T08:05:00Z');
   await g.run('runAgent');
   assert.ok(rows().some((r) => r.startsWith('Horizon')), 'not removed a second time');
+});
+
+test('an upgraded sheet whose Reminder 2 says 15 has it emptied once; a 15 typed again stays', async () => {
+  const g = makeGoogle('2026-10-10T07:00:00Z');
+  vm.runInContext(code, g.context);
+  courtOnlySheet(g);
+  await g.run('runAgent');
+  const settings = g.sheet('Settings');
+  const row = settings.find('Attendant reminder 2 (minutes before)');
+  assert.equal(settings.get(row, 2), '', 'one reminder, 60 minutes before');
+  assert.equal(settings.get(settings.find('Attendant reminder 1 (minutes before)'), 2), '60');
+  assert.match(g.status()['Last changes the agent made to this sheet'], /Settings: emptied "Attendant reminder 2" - one reminder, 60 minutes before/);
+  settings.set(row, 2, '15');
+  g.at('2026-10-10T07:05:00Z');
+  await g.run('runAgent');
+  assert.equal(settings.get(row, 2), '15', 'a value typed later is kept');
+});
+
+test('the free slots email is a timetable: the Preview tab says so, the email carries the grid', async () => {
+  const g = makeGoogle('2026-10-07T03:50:00Z'); // Wed 7 Oct, 5:50 in Kigali
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  goLive(g, 'Preview');
+  g.at('2026-10-07T04:30:00Z'); // 6:30: the morning update
+  await g.run('runAgent');
+  const row = g.sheet('Preview').rows().find((r) => r[1] === 'free-slots');
+  assert.equal(row[2], 'jimmy@zaria.rw');
+  assert.equal(row[3], 'Free slots this week: Wed 7 - Tue 13 Oct, open 8 AM-11 PM');
+  assert.match(String(row[4]), /\n\(sent as a timetable\)$/);
+
+  g.sheet('Settings').set(g.sheet('Settings').find('Channel'), 2, 'Email');
+  g.clearSent();
+  g.at('2026-10-08T04:30:00Z'); // Thu 8 Oct, 6:30
+  await g.run('runAgent');
+  const mail = g.sent.find((m) => /^Free slots this week/.test(m.subject));
+  assert.equal(mail.to, 'jimmy@zaria.rw');
+  assert.match(mail.htmlBody, />Free</);
+  assert.match(mail.htmlBody, />Today</);
+  assert.match(mail.body, /^Free slots this week\nThu 8 - Wed 14 Oct, open 8 AM-11 PM\nToday, Thu 8 Oct\n/);
+  assert.doesNotMatch(mail.body, /sent as a timetable/);
+});
+
+test('Regular Clients: Agent status column, Type list and note are added once; a row mistake does not freeze the rest', async () => {
+  const g = makeGoogle('2026-10-07T08:00:00Z'); // Wed 7 Oct, 10:00 in Kigali
+  vm.runInContext(code, g.context);
+  // The tab as the last version made it, with a mistake in row 6.
+  const sh = g.ss.insertSheet('Regular Clients');
+  sh.cells = [
+    ['Regular clients (booked directly with Zaria)'],
+    ['Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.'],
+    [],
+    ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'],
+    ['MTN', 'Multi-Purpose Court', 'Thursday', '17:00', '19:00', 'Monthly', '', ''],
+    ['X', 'Multi-Purpose Court', 'Friday', '19:00', '17:00', 'Monthly', '', ''],
+    ['Horizon', 'Multi-Purpose Court', 'Friday', '15:00', '17:00', 'Books when coming', '', ''],
+  ];
+  await g.run('setup');
+  assert.ok(!g.sheet('Preview').rows().some((r) => r[1] === 'config-error'), 'a row mistake is not a "Settings problem"');
+  goLive(g);
+  g.at('2026-10-07T08:05:00Z');
+  await g.run('runAgent');
+
+  assert.deepEqual(sh.rows()[3], ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until', 'Agent status']);
+  assert.equal(sh.get(2, 1), 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.');
+  assert.deepEqual(sh.validations.filter((v) => v.col === 6).map((v) => [v.row, v.numRows, [...v.rule.list], v.rule.allowInvalid]),
+    [[5, 100, ['Monthly', 'Books when coming'], true]], 'the Type list, once; other values still allowed');
+  const upgrades = g.logs.filter((l) => /Regular Clients: (added the Agent status column|Type now offers Monthly or Books when coming|new note at the top)/.test(l));
+  assert.equal(upgrades.length, 3, upgrades.join('\n'));
+  assert.equal(sh.get(5, 9), 'OK: plays Thursdays 5:00-7:00 PM at Multi-Purpose Court. Counted in the weekly report.');
+  assert.equal(sh.get(6, 9), 'Problem: End must be after Start. This row is not used until it is fixed.');
+  assert.equal(sh.get(7, 9), 'OK: books when coming - Fridays 3:00-5:00 PM at Multi-Purpose Court. Named in the reminders when you book them on Ticqet.');
+  assert.equal(sh.get(8, 1), 'LOCAL CHAMPIONS', 'the pitches\' rows from the build');
+  assert.equal(sh.get(8, 9), 'Starts Fri 9 Oct 2026.');
+
+  const status = g.status();
+  assert.equal(status['Mistakes in the sheet'], 'None');
+  assert.match(status['Things to check'], /Regular Clients row 6 \(X\): End must be after Start\. This row is not used until it is fixed\./);
+
+  // The other rows are still used: bookings in their hours send nothing.
+  g.clearSent();
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']);
+  g.ticqet.add('Friday 09 October 2026', 'hz', ['15', '16']);
+  g.at('2026-10-07T08:10:00Z');
+  await g.run('runAgent');
+  assert.deepEqual(g.sent.map((m) => m.subject), []);
+  const logged = Object.fromEntries(g.sheet('Bookings Log').rows().slice(1).map((r) => [r[8], r[6]]));
+  assert.equal(logged.mtn, 'MTN');
+  assert.equal(logged.hz, 'Horizon');
+
+  // The next morning, the Admin notes list the row until it is fixed.
+  g.at('2026-10-08T04:30:00Z'); // Thu 8 Oct, 6:30 in Kigali
+  await g.run('runAgent');
+  const notes = g.sent.find((m) => m.subject === 'Admin notes');
+  assert.equal(notes.to, 'clovis@gmail.com');
+  assert.match(notes.body, /Regular Clients rows to fix:\nRow 6 \(X\): End must be after Start\./);
+  assert.ok(!g.sent.some((m) => m.subject === 'Settings problem'));
+
+  // A mistake on the Contacts tab: the agent keeps its last good settings, so
+  // a row changed since then is not used yet.
+  g.sheet('Contacts').set(6, 3, 'alex@gmail');
+  sh.set(5, 4, '18:00');
+  g.at('2026-10-08T04:35:00Z');
+  await g.run('runAgent');
+  assert.match(sh.get(5, 9), /^Not used yet: a mistake on the Settings, Contacts or Facilities tab \(see the Status tab\)/);
+  assert.match(sh.get(7, 9), /^OK: books when coming/);
+  assert.match(sh.get(6, 9), /^Problem: /);
+});
+
+// The timetable of this update: the October dates at the pitches are emptied.
+const CLEAR = [{ id: 'clear-oct', clearDates: { facilities: ['5-a-side Pitch A', '5-a-side Pitch B'], from: '2026-10-09', until: '2026-10-31' } }];
+const codeWithClear = await buildAppsScript({ defaults: { ...DEFAULTS, regularFixes: CLEAR }, write: false });
+
+test('the clearDates fix empties the old dates at the pitches once', async () => {
+  const g = makeGoogle('2026-12-03T08:00:00Z'); // Thu 3 Dec, 10:00 in Kigali
+  const sh = g.ss.insertSheet('Regular Clients');
+  sh.cells = [
+    ['Regular clients (booked directly with Zaria)'], ['Their hours are never announced as new bookings.'], [],
+    ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'],
+    ['BSC', '5-a-side Pitch A', 'Tuesday', '18:00', '19:00', 'Monthly', '09/10/2026', new Date('2026-10-31T00:00:00+02:00')],
+    ['Lions', '5-a-side Pitch B', 'Wednesday', '19:00', '21:00', 'Monthly', '2026-10-09', '30/11/2026'],
+    ['MTN', 'Multi-Purpose Court', 'Tuesday', '19:00', '21:00', 'Monthly', '', '31/10/2026'],
+  ];
+  vm.runInContext(codeWithClear, g.context);
+  await g.run('setup');
+  const dates = () => sh.rows().slice(4).map((r) => [r[0], r[6], r[7]]);
+  assert.deepEqual(dates(), [
+    ['BSC', '', ''],
+    ['Lions', '', '30/11/2026'],
+    ['MTN', '', '31/10/2026'],
+  ], 'only the pitch cells equal to the fix are emptied');
+  assert.match(g.status()['Last changes the agent made to this sheet'],
+    /Regular Clients: cleared From 09\/10\/2026 and Until 31\/10\/2026 on 2 rows at 5-a-side Pitch A, 5-a-side Pitch B/);
+  assert.equal(sh.get(5, 9), 'OK: plays Tuesdays 6:00-7:00 PM at 5-a-side Pitch A. Counted in the weekly report.', 'the pitch team is back');
+
+  sh.set(5, 8, '31/10/2026'); // typed back on purpose
+  g.at('2026-12-03T08:05:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.get(5, 8), '31/10/2026', 'applied once');
+});
+
+test('the Played tab is added after the Bookings Log and filled at the first run after midnight in Kigali', async () => {
+  const g = makeGoogle('2026-10-08T21:55:00Z'); // Thu 8 Oct, 23:55 in Kigali
+  vm.runInContext(code, g.context);
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']); // MTN's usual Thursday hours
+  await g.run('setup');
+  assert.deepEqual(g.ss.getSheets().map((s) => s.getName()).slice(2, 4), ['Bookings Log', 'Played']);
+  const sh = g.sheet('Played');
+  assert.equal(sh.get(1, 1), "Regular teams' sessions");
+  assert.equal(sh.get(2, 1), 'One row per regular team\'s usual session, written each night. Played = Yes when their slot was booked on Ticqet. Before the Monday report, change Played to No if a team did not come, or to Yes if they played without a booking.');
+  assert.deepEqual(sh.rows()[3], ['Date', 'Day', 'Facility', 'Team', 'Time', 'Hours', 'Played', 'Note']);
+  assert.equal(sh.rows().length, 4, 'nothing before midnight');
+
+  g.at('2026-10-08T22:05:00Z'); // Fri 9 Oct, 00:05 in Kigali
+  await g.run('runAgent');
+  const rows = sh.rows().slice(4);
+  assert.equal(rows.length, 1, 'one row per regular session of Thu 8 Oct');
+  assert.equal(rows[0][0].toISOString(), '2026-10-08T12:00:00.000Z', 'a date cell: Thu 8 Oct in Kigali');
+  assert.deepEqual(rows[0].slice(1), ['Thu', 'Multi-Purpose Court', 'MTN', '5-7 PM', 2, 'Yes', '']);
+  assert.ok(sh.validations.some((v) => v.col === 7 && v.rule.list && [...v.rule.list].join() === 'Yes,No' && v.rule.allowInvalid === true), 'Played: Yes or No');
+
+  g.at('2026-10-08T22:10:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.rows().length, 5, 'recorded once');
+});
+
+test('the weekly report reads the Played tab as the admin left it', async () => { // Review Focus 2
+  const g = makeGoogle('2026-12-15T08:00:00Z'); // Tue 15 Dec, 10:00 in Kigali: the week is Mon 7 - Sun 13 Dec
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  goLive(g);
+  const settings = g.sheet('Settings');
+  settings.set(settings.find('Weekly report to'), 2, ' Finance@Example.com; ');
+  const sh = g.sheet('Played');
+  [
+    [new Date(Date.UTC(2026, 11, 7, 12)), 'Mon', 'Multi-Purpose Court', 'MTN', '7-9 PM', 2, 'yes', ''],
+    ['08/12/2026', 'Tue', 'Multi-Purpose Court', 'MTN', '7-9 PM', '2', 'YES', ''],
+    ['2026-12-09', 'Wed', 'Multi-Purpose Court', 'Oxygen 250', '7-9 PM', 2, 'No', 'Did not come'],
+    ['soon', 'Thu', 'Multi-Purpose Court', 'MTN', '7-9 PM', 2, 'Yes', 'no readable date: skipped'],
+  ].forEach((row, i) => row.forEach((v, j) => sh.set(5 + i, j + 1, v)));
+  g.sent.length = 0;
+  await g.run('sendWeeklyReportNow');
+  assert.equal(g.sent.length, 1, 'only the report');
+  assert.equal(g.sent[0].to, 'finance@example.com');
+  assert.equal(g.sent[0].subject, 'Regular teams who played: Mon 7 - Sun 13 Dec');
+  assert.match(g.sent[0].body, /\nMTN: 2 sessions, 4 hrs\nMulti-Purpose Court {2}Mon 7, Tue 8 {2}7-9 PM\n/);
+  assert.match(g.sent[0].body, /\nTotal: 1 team, 2 sessions, 4 hrs\n/);
+  assert.match(g.ss.toasts.at(-1), /^Weekly report sent to 1 address\.$/);
+
+  g.at('2026-12-15T08:05:00Z'); // the next check
+  await g.run('runAgent');
+  assert.equal(g.status()['Weekly report'], 'Last sent Tue 15 Dec, 10:00 AM. Next: Mon 21 Dec, 8:00 AM');
+});
+
+test('the weekly report button says where the report is, or what is missing', async () => {
+  const g = makeGoogle('2026-12-15T08:00:00Z');
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  await g.run('sendWeeklyReportNow');
+  assert.match(g.ss.toasts.at(-1), /^No address: fill in "Weekly report to" on the Settings tab\.$/);
+  const settings = g.sheet('Settings');
+  settings.set(settings.find('Weekly report to'), 2, 'finance@example.com');
+  await g.run('sendWeeklyReportNow');
+  assert.equal(g.sent.length, 0, 'Preview: nothing sent');
+  assert.match(g.ss.toasts.at(-1), /^Channel is Preview: the weekly report is on the Preview tab, not sent\.$/);
+  assert.ok(g.sheet('Preview').rows().some((r) => r[1] === 'weekly-report' && r[2] === 'finance@example.com'));
+});
+
+test('a Played day is written once, even when the agent could not save its memory that run', async () => {
+  const g = makeGoogle('2026-10-08T21:55:00Z'); // Thu 8 Oct, 23:55 in Kigali
+  vm.runInContext(code, g.context);
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']);
+  await g.run('setup');
+  const ps = g.context.PropertiesService;
+  const real = ps.getScriptProperties;
+  ps.getScriptProperties = () => ({ ...real(), setProperties: () => { throw new Error('Service invoked too many times: properties'); } });
+  g.at('2026-10-08T22:05:00Z'); // Fri 9 Oct, 00:05 in Kigali: Thu 8 Oct is written to the tab, the memory is not saved
+  await g.run('runAgent');
+  ps.getScriptProperties = real;
+  const sh = g.sheet('Played');
+  assert.equal(sh.rows().length, 5, 'written');
+  assert.ok(g.logs.some((l) => /could not save the agent's memory/.test(l)), 'the failed save is logged');
+  g.at('2026-10-08T22:10:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.rows().length, 5, 'not written twice');
 });

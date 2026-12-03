@@ -39,6 +39,9 @@ function sendTestEmail() { return ZariaAgent.sendTestEmail(); }
 
 /** Adds the "Zaria Agent" menu when the sheet is opened. */
 function onOpen(e) { return ZariaAgent.onOpen(e); }
+
+/** Sends the weekly report again (after a correction on the Played tab). */
+function sendWeeklyReportNow() { return ZariaAgent.sendWeeklyReportNow(); }
 `;
 
 // Regular clients, contacts (names, roles, emails, ticks) and schedule changes
@@ -68,7 +71,9 @@ export function localDefaults(dir = path.join(root, 'config')) {
   }));
   // Timetable changes the agent makes to the Regular Clients tab, once each.
   const regularFixes = read('regular-fixes.json') || [];
-  return { regulars, contacts, changes, regularFixes };
+  // Who gets the weekly report: kept in the local settings only, never in git.
+  const weeklyReportTo = [].concat(settings.weeklyReportTo || []).join(', ');
+  return { regulars, contacts, changes, regularFixes, weeklyReportTo };
 }
 
 const swapNodeModules = {

@@ -4,9 +4,9 @@
 // (tools/xlsx-to-config.js) and for the Google Sheet (apps-script/).
 //
 //   convertSheets([{ sheet: 'Contacts', data: [[...], ...] }, ...], baseSettings)
-//     -> { settings, regulars, contacts, changes, errors, warnings }
+//     -> { settings, regulars, regularRows, regularProblems, contacts, changes, errors, warnings }
 
-import { DEFAULT_SETTINGS, withDefaults, normalizePhone, normalizeEmail, normalizeChannel } from './config.js';
+import { DEFAULT_SETTINGS, withDefaults, normalizePhone, normalizeEmail, normalizeChannel, regularKind } from './config.js';
 import { WEEKDAYS } from './time.js';
 import { resolveFacility, sameName } from './facilities.js';
 import { cleanChanges } from './changes.js';
@@ -95,6 +95,12 @@ const SETTINGS_ROWS = [
   ['umuganda', (v, s) => { s.umuganda = toSpan(v); }],
   ['car-free day', (v, s) => { s.carFreeDay = toSpan(v); }],
   ['free slots', (v, s) => { s.openingHours = toSpan(v); }],
+  // Empty cells keep the defaults; anything else is checked by withDefaults.
+  ['announce a new booking after', (v, s) => { if (str(v)) s.confirmMinutes = Number(str(v)); }],
+  ['email bookings straight away', (v, s) => { if (str(v)) s.instantAlertDays = Number(str(v)); }],
+  ['weekly report to', (v, s) => { s.weeklyReportTo = str(v); }],
+  ['weekly report day', (v, s) => { if (str(v)) s.weeklyReportDay = weekday(v) || str(v); }],
+  ['weekly report time', (v, s) => { if (str(v)) s.weeklyReportTime = toHHMM(v) || str(v); }],
 ];
 
 // "08:00-11:00" -> { start: '08:00', end: '11:00' }; empty or "No" -> null.
@@ -141,7 +147,14 @@ export function convertSheets(sheets, baseSettings = DEFAULT_SETTINGS) {
   const watchedNow = overrides.facilities || baseSettings.facilities || [baseSettings.court].filter(Boolean);
 
   // ---------- Regular Clients ----------
+  // A mistake in one row only affects that row: the row is not used, and it
+  // is reported (Things to check, the Admin notes, its Agent status cell).
+  //   regularRows: every row as typed, for its Agent status
+  //     [{ row, client, facility, day, start, end, type, kind, from, until, problem?, overlaps }]
+  //   regularProblems: [{ row, client, problem }]
   const regulars = [];
+  const regularRows = [];
+  const regularProblems = [];
   const rc = table(byName.get('regular clients') || [], ['Client']);
   if (!rc) errors.push('Sheet "Regular Clients" (with a "Client" header) not found.');
   else {
@@ -149,52 +162,55 @@ export function convertSheets(sheets, baseSettings = DEFAULT_SETTINGS) {
       client: rc.col('client'), facility: rc.col('facility'), day: rc.col('day'), start: rc.col('start'),
       end: rc.col('end'), type: rc.col('type'), from: rc.col('from'), until: rc.col('until'),
     };
-    let missingDates = 0;
     for (const { r, excelRow } of rc.rows) {
       const client = str(r[c.client]);
       if (!client || /^regular hours per week/i.test(client)) continue;
-      const where = `Regular Clients row ${excelRow} (${client})`;
       const day = weekday(r[c.day]);
       const start = toHHMM(r[c.start]);
       const end = toHHMM(r[c.end]);
       const from = toISODate(r[c.from]);
       const until = toISODate(r[c.until]);
-      if (!day) { errors.push(`${where}: Day must be a weekday name.`); continue; }
-      if (!start || !end) { errors.push(`${where}: Start and End must be times like 17:00.`); continue; }
-      if (end <= start) { errors.push(`${where}: End must be after Start.`); continue; }
-      if (from === undefined || until === undefined) { errors.push(`${where}: From/Until must be dates (DD/MM/YYYY).`); continue; }
-      if (from && until && until < from) { errors.push(`${where}: Until is before From.`); continue; }
-      if (!from || !until) missingDates += 1;
+      const type = str(r[c.type]) || null;
       // The facility as written on the Facilities tab ("Pitch A" -> "5-a-side Pitch A").
       const typed = str(r[c.facility]);
       let facility = watchedNow[0]?.name || baseSettings.court?.name || 'Multi-Purpose Court';
-      if (typed) {
-        const known = resolveFacility(typed, listedFacilities || watchedNow) || resolveFacility(typed, watchedNow);
-        if (known) facility = known.name;
-        else {
-          facility = typed;
-          warnings.push(`${where}: facility "${typed}" is not on the Facilities tab - this row is not used.`);
-        }
+      const known = typed ? resolveFacility(typed, listedFacilities || watchedNow) || resolveFacility(typed, watchedNow) : null;
+      if (typed) facility = known ? known.name : typed;
+      let problem = null;
+      if (!day) problem = 'Day must be a weekday name.';
+      else if (!start || !end) problem = 'Start and End must be times like 17:00.';
+      else if (end <= start) problem = 'End must be after Start.';
+      else if (from === undefined || until === undefined) problem = 'From/Until must be dates (DD/MM/YYYY).';
+      else if (from && until && until < from) problem = 'Until is before From.';
+      else if (typed && !known) problem = `facility "${typed}" is not on the Facilities tab.`;
+      const row = {
+        row: excelRow, client, facility, day, start, end, type, kind: regularKind(type),
+        from: from || null, until: until || null, overlaps: [],
+      };
+      if (problem) {
+        row.problem = problem;
+        regularProblems.push({ row: excelRow, client, problem });
+        warnings.push(`Regular Clients row ${excelRow} (${client}): ${problem} This row is not used until it is fixed.`);
+      } else {
+        regulars.push({ client, facility, day, start, end, type, kind: row.kind, from: row.from, until: row.until });
       }
-      regulars.push({
-        client,
-        facility,
-        day, start, end,
-        type: str(r[c.type]) || null,
-        from: from || null,
-        until: until || null,
-      });
+      regularRows.push(row);
     }
-    for (let i = 0; i < regulars.length; i++) {
-      for (let j = i + 1; j < regulars.length; j++) {
-        const a = regulars[i];
-        const b = regulars[j];
-        if (sameName(a.facility, b.facility) && a.day === b.day && a.start < b.end && b.start < a.end) {
+    // Two rows overlap when they share a facility, day and hours, and their
+    // From/Until dates meet (a team that ended and the one after it do not).
+    const datesMeet = (a, b) => (!a.until || !b.from || b.from <= a.until) && (!b.until || !a.from || a.from <= b.until);
+    const good = regularRows.filter((x) => !x.problem);
+    for (let i = 0; i < good.length; i++) {
+      for (let j = i + 1; j < good.length; j++) {
+        const a = good[i];
+        const b = good[j];
+        if (sameName(a.facility, b.facility) && a.day === b.day && a.start < b.end && b.start < a.end && datesMeet(a, b)) {
           warnings.push(`${a.client} and ${b.client} overlap on ${a.day} at ${a.facility} (${a.start}-${a.end} / ${b.start}-${b.end}).`);
+          a.overlaps.push({ client: b.client, day: b.day, start: b.start, end: b.end });
+          b.overlaps.push({ client: a.client, day: a.day, start: a.start, end: a.end });
         }
       }
     }
-    if (missingDates) warnings.push(`${missingDates} regular client row(s) have no From/Until date - treated as ongoing. Add dates so the agent knows when an arrangement ends.`);
   }
 
   // ---------- Contacts ----------
@@ -293,11 +309,17 @@ export function convertSheets(sheets, baseSettings = DEFAULT_SETTINGS) {
   }
 
   // A reminder column nobody is ticked in (or only people without an address).
+  // With one reminder, everyone ticked in either column gets it.
   if (settings && ct && (ct.col('reminder 1') >= 0 || ct.col('reminder 2') >= 0)) {
-    settings.attendantReminderMinutes.slice(0, 2).forEach((mins, i) => {
-      const key = i === 0 ? 'reminder1' : 'reminder2';
-      if (!contacts.some((x) => x[key])) warnings.push(`Nobody gets Reminder ${i + 1} (${mins} min before a session): tick someone in that column.`);
-    });
+    const mins = settings.attendantReminderMinutes;
+    if (mins.length === 1) {
+      if (!contacts.some((x) => x.reminder1 || x.reminder2)) warnings.push(`Nobody gets Reminder 1 (${mins[0]} min before a session): tick someone in the Reminder 1 or Reminder 2 column.`);
+    } else {
+      mins.slice(0, 2).forEach((m, i) => {
+        const key = i === 0 ? 'reminder1' : 'reminder2';
+        if (!contacts.some((x) => x[key])) warnings.push(`Nobody gets Reminder ${i + 1} (${m} min before a session): tick someone in that column.`);
+      });
+    }
   }
 
   // Contacts who cannot be reached on the chosen channel.
@@ -340,5 +362,5 @@ export function convertSheets(sheets, baseSettings = DEFAULT_SETTINGS) {
       .map(({ row, ...x }) => ({ ...x, facility: str(x.facility), client: str(x.client), newTime: str(x.newTime), reason: str(x.reason), email: yes(x.email) }));
   }
 
-  return { settings, regulars, contacts, changes, changeRows, errors, warnings };
+  return { settings, regulars, regularRows, regularProblems, contacts, changes, changeRows, errors, warnings };
 }

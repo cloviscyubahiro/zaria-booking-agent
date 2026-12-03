@@ -10,7 +10,7 @@
 // Several facilities are watched (the Multi-Purpose Court and the 5-a-side
 // pitches), so every booking line starts with the facility's name.
 
-import { shortDate, formatRange, compactRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso } from './time.js';
+import { shortDate, formatRange, compactRange, spacedRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso, hhmmToMinutes } from './time.js';
 import { rangesText } from './bookings.js';
 import { carFreeExtra } from './changes.js';
 
@@ -75,11 +75,19 @@ function weekItem(s) {
 
 // ---------- team alerts ----------
 
-// A new online booking on Ticqet.
-export function newBooking(booking, facility = booking.facility) {
+// "Multi-Purpose Court, tomorrow 9:00-11:00 PM (2 hrs)" for today or tomorrow
+// (`when`), else "Multi-Purpose Court, Thu 8 Oct, 9:00-11:00 PM (2 hrs)".
+function whereWhen(facility, booking, when) {
+  return when
+    ? `${facility}, ${when} ${rangesText(booking.ranges)}`
+    : `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)}`;
+}
+
+// A new online booking on Ticqet. `when` = 'today' / 'tomorrow' / null.
+export function newBooking(booking, facility = booking.facility, when = null) {
   return [
-    `${HEAD}: New booking`,
-    `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)}`,
+    `${HEAD}: Online booking`,
+    whereWhen(facility, booking, when),
   ].join('\n');
 }
 
@@ -96,27 +104,27 @@ export function bookingsDigest(bookings, maxLines = 6) {
 
 // A booking that disappeared (cancelled / freed up). `regular` is the client's
 // name when the freed hours were a regular client's block.
-export function cancelledBooking(booking, facility = booking.facility, regular = null) {
+export function cancelledBooking(booking, facility = booking.facility, regular = null, when = null) {
   const whose = regular ? ` (was ${possessive(regular)} regular slot)` : '';
   return [
     `${HEAD}: Booking cancelled`,
-    `${facility}, ${dayText(booking.date)}, ${rangesText(booking.ranges)} is now FREE${whose}.`,
+    `${whereWhen(facility, booking, when)} is now FREE${whose}.`,
   ].join('\n');
 }
 
 // A booking whose hours changed.
-export function changedBooking(before, after, facility = after.facility) {
+export function changedBooking(before, after, facility = after.facility, when = null) {
   return [
     `${HEAD}: Booking changed`,
-    `${facility}, ${dayText(after.date)}: was ${rangesText(before.ranges)}, now ${rangesText(after.ranges)}.`,
+    `${facility}, ${when || dayText(after.date)}: was ${rangesText(before.ranges)}, now ${rangesText(after.ranges)}.`,
   ].join('\n');
 }
 
-// One compact line per alert that was held overnight (quiet hours). These are
-// added to the morning update instead of being sent in the night.
+// One compact line per alert for the morning update: held by quiet hours, or
+// for a date after tomorrow. Always with the date.
 export function overnightLine(type, booking, after = null) {
   const at = `${booking.facility}, ${dayText(booking.date)}`;
-  if (type === 'new' || type === 'digest') return `New: ${at}, ${rangesText(booking.ranges)}`;
+  if (type === 'new' || type === 'digest') return `Online booking: ${at}, ${rangesText(booking.ranges)}`;
   if (type === 'cancelled') return `Cancelled: ${at}, ${rangesText(booking.ranges)} (now free)`;
   if (type === 'changed') return `Changed: ${at}, now ${rangesText(after.ranges)}`;
   if (type === 'event') return `Event booked: ${at}, ${rangesText(booking.ranges)}`;
@@ -216,15 +224,17 @@ export function reminder(items, minutesBefore, isFirst, readyByMinutes) {
 }
 
 // A booking made less than an hour before it starts (or after it started).
-// Attendants get this one message instead of their usual two reminders.
+// Attendants get this one message instead of their usual reminder. A regular
+// team's booking names the team (`client`).
 export function lastMinute(session, facility, minutesToStart) {
   const range = formatRange(session.startHour, session.endHour);
+  const team = session.client ? `: ${session.client} (regular client)` : '';
   const action = minutesToStart <= 0
     ? 'It has already started - please open it now.'
     : `Starts in ${minutesToStart} min. Please open it and have balls ready.`;
   return [
     `${HEAD}: Booking starting soon`,
-    `${facility}, today ${range}, just booked on Ticqet.`,
+    `${facility}, today ${range}${team}, just booked on Ticqet.`,
     action,
   ].join('\n');
 }
@@ -262,7 +272,7 @@ export function dailyUpdate(date, sections, { overnight = [], dataOk = true, not
   if (single && sections[0].sessions.length) lines.push(`Total booked: ${hrsText(total)}`);
   if (notes.length) lines.push('Notes:', ...notes);
   if (!dataOk) lines.push('(Ticqet could not be read - this list may be incomplete.)');
-  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (overnight.length) lines.push('New since yesterday:', ...overnight);
   return lines.join('\n');
 }
 
@@ -307,33 +317,178 @@ export function weeklyOverview(rangeText, sections, { overnight = [], dataOk = t
   }
   if (single && anything) lines.push(`Total: ${hrsText(grand)}`);
   if (!dataOk) lines.push('(Ticqet could not be read - this list may be incomplete.)');
-  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (overnight.length) lines.push('New since yesterday:', ...overnight);
   return lines.join('\n');
 }
 
-// Hours still free to offer clients (for the people who take their calls).
-// `sections` = one per facility: [{ name, days: [{ date, free, carFree? }] }],
-// `free` = [{ startHour, endHour }] or null (Ticqet not read for that date).
-// `open`/`close` = the opening hours; `asOf` = the time it was made.
+// "Court" for "Multi-Purpose Court", "Pitch A" for "5-a-side Pitch A".
+const shortName = (name) => String(name).replace(/^(5-a-side|Multi-Purpose)\s+/i, '');
+
+// "7-10 AM" from minutes since midnight; "7:30 AM-10:00 AM" when not whole hours.
+function spacedSpan(startMin, endMin) {
+  if (startMin % 60 === 0 && endMin % 60 === 0) return spacedRange(startMin / 60, endMin / 60);
+  return `${clockLabelMinutes(startMin)}-${clockLabelMinutes(endMin)}`;
+}
+
+// "Wed 2 - Tue 8 Dec", or "Mon 28 Dec - Sun 3 Jan" across months.
+function weekRange(a, b) {
+  const first = dayText(a);
+  return a.y === b.y && a.m === b.m ? `${first.split(' ').slice(0, 2).join(' ')} - ${dayText(b)}` : `${first} - ${dayText(b)}`;
+}
+
+const hourLabel = (h) => `${h % 12 || 12} ${h % 24 < 12 ? 'AM' : 'PM'}`;
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+// Hours still free to offer clients (for the people who take their calls), for
+// the week ahead. `sections` = one per facility: [{ name, days: [{ date, free,
+// carFree?, umuganda? }] }], `free` = [{ startHour, endHour }] or null (Ticqet
+// not read for that date). `open`/`close` = the opening hours; `asOf` = the
+// time it was made. Returns { text, html }: the text day by day (the email's
+// text part, the Preview tab), and the timetable for the email - one grid per
+// facility, hours down the side, days across, "Free" in every free hour.
 export function freeSlots(sections, { open, close, asOf }) {
   const days = sections[0].days;
-  const lines = [
-    `${HEAD}: Free slots, ${dayText(days[0].date)} - ${dayText(days[days.length - 1].date)}`,
-    `Hours not booked on Ticqet and not a regular team's, between ${compactRange(open, close)}.`,
+  const range = weekRange(days[0].date, days[days.length - 1].date);
+  const hours = spacedRange(open, close);
+  const freeText = (free) => {
+    if (!free) return 'not read - check Ticqet';
+    return free.length ? free.map((r) => spacedRange(r.startHour, r.endHour)).join(', ') : 'full';
+  };
+
+  const notes = [];
+  days.forEach((d, i) => {
+    const label = dayText(d.date);
+    const carFree = [...new Set(sections.map((s) => s.days[i].carFree).filter(Boolean).map((c) => spacedSpan(c.start, c.end)))];
+    for (const span of carFree) notes.push(`${label}: car-free day ${span}.`);
+    const u = sections.map((s) => s.days[i].umuganda).find(Boolean);
+    if (u) notes.push(`${label}: Umuganda ${spacedSpan(u.start, u.end)}.`);
+    if (sections.some((s) => !s.days[i].free)) notes.push(`${label}: not read from Ticqet - check Ticqet.`);
+  });
+  const asOfLine = `As of ${asOf}. Check Ticqet before you confirm a time: it may have been booked since.`;
+
+  const text = [`${HEAD}: Free slots this week`, `${range}, open ${hours}`];
+  days.forEach((d, i) => {
+    text.push(i === 0 ? `Today, ${dayText(d.date)}` : dayText(d.date));
+    for (const sec of sections) text.push(`${shortName(sec.name)}: ${freeText(sec.days[i].free)}`);
+  });
+  text.push(...notes, asOfLine);
+
+  // Inline styles only (email apps drop style sheets).
+  const NAVY = '#093254';
+  const GREY = '#5b6475';
+  const cell = 'height:17px;padding:0;border:1px solid #ffffff;text-align:center;font-size:10px;';
+  const html = [
+    '<div style="max-width:400px">',
+    `<p style="margin:0 0 4px;font-size:14px;color:${GREY}">${escHtml(range)} &middot; open ${escHtml(hours)}</p>`,
+    `<p style="margin:0 0 8px;font-size:13px;color:${GREY}">Free = you can offer it. Grey = booked, a regular team's hours, or Umuganda.</p>`,
   ];
   for (const sec of sections) {
-    lines.push(`${sec.name}:`);
-    sec.days.forEach((d, i) => {
-      const label = `${i === 0 ? 'Today' : dayText(d.date)}${d.carFree ? ` (car-free day ${minuteSpan(d.carFree.start, d.carFree.end)})` : ''}`;
-      let what;
-      if (!d.free) what = 'not read from Ticqet - check Ticqet';
-      else if (!d.free.length) what = 'full';
-      else what = d.free.map((r) => compactRange(r.startHour, r.endHour)).join(', ');
-      lines.push(`${label}: ${what}`);
-    });
+    html.push(`<p style="margin:14px 0 4px;font-size:15px;font-weight:bold;color:${NAVY}">${escHtml(sec.name)}</p>`);
+    html.push('<table style="border-collapse:collapse;width:100%;table-layout:fixed">');
+    const head = sec.days.map((d, i) => `<th style="padding:2px 0;font-size:10.5px;font-weight:bold;color:${NAVY};text-align:center">${i === 0 ? 'Today' : dayText(d.date).split(' ')[0]}<br><span style="color:${GREY}">${d.date.d}</span></th>`);
+    html.push(`<tr><th style="width:40px"></th>${head.join('')}</tr>`);
+    for (let h = open; h < close; h++) {
+      const cells = sec.days.map((d) => {
+        if (!d.free) return `<td style="${cell}background:#e3e6eb;color:${GREY}">?</td>`;
+        return d.free.some((r) => h >= r.startHour && h < r.endHour)
+          ? `<td style="${cell}background:#c8e6c9;color:#1b5e20;font-weight:bold">Free</td>`
+          : `<td style="${cell}background:#e3e6eb"></td>`;
+      });
+      html.push(`<tr><td style="width:40px;padding:0 4px 0 0;font-size:10px;color:${GREY};text-align:right;white-space:nowrap">${hourLabel(h)}</td>${cells.join('')}</tr>`);
+    }
+    html.push('</table>');
   }
-  lines.push(`As of ${asOf}. Check Ticqet before you confirm a time: it may have been booked since.`);
+  for (const line of [...notes, asOfLine]) html.push(`<p style="margin:8px 0 0;font-size:13px;color:${GREY}">${escHtml(line)}</p>`);
+  html.push('</div>');
+  return { text: text.join('\n'), html: html.join('\n') };
+}
+
+// ---------- the weekly report for finance ----------
+
+const sameText = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+const byName = (a, b) => String(a).toLowerCase().localeCompare(String(b).toLowerCase());
+// "Tue 8": the day of a date in the report's week (the heading gives the month).
+const weekDay = (d) => dayText(d).split(' ').slice(0, 2).join(' ');
+
+// Where a Played time ("7-9 PM", "10 AM-12 PM") starts, in minutes, for
+// sorting; a time typed some other way sorts last.
+function startOfTime(t) {
+  const s = String(t);
+  const m = s.match(/^\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
+  if (!m) return Infinity;
+  const mer = (m[3] || (s.match(/AM|PM/i) || ['AM'])[0]).toUpperCase();
+  return ((Number(m[1]) % 12) + (mer === 'PM' ? 12 : 0)) * 60 + Number(m[2] || 0);
+}
+
+// The Monday report of the regular teams who played, from the Played rows
+// (`rows`: the Yes rows of the week). `quiet`: teams with a usual session that
+// week and no Yes row. `unrecorded`: dates with no Played row, each with the
+// `teams` who usually play then. `facilities`: the watched names, in the order
+// the lines go.
+export function weeklyReport({ from, to, rows, quiet = [], unrecorded = [], facilities = [] }) {
+  const lines = [`${HEAD}: Regular teams who played: ${weekRange(from, to)}`];
+  const teams = new Map(); // name in lower case -> { name, rows }
+  for (const r of [...rows].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))) {
+    const k = String(r.client).trim().toLowerCase();
+    if (!teams.has(k)) teams.set(k, { name: String(r.client).trim(), rows: [] });
+    teams.get(k).rows.push(r);
+  }
+  const order = (name) => {
+    const i = facilities.findIndex((f) => sameText(f, name));
+    return i < 0 ? facilities.length : i;
+  };
+  const round = (n) => Math.round(n * 100) / 100;
+  let sessions = 0;
+  let hours = 0;
+  for (const t of [...teams.values()].sort((a, b) => byName(a.name, b.name))) {
+    const h = t.rows.reduce((sum, r) => sum + (Number(r.hours) || 0), 0);
+    sessions += t.rows.length;
+    hours += h;
+    lines.push(`${t.name}: ${t.rows.length} ${plural(t.rows.length, 'session', 'sessions')}, ${hrsText(round(h))}`);
+    const groups = new Map(); // facility|time -> { facility, time, dates }
+    for (const r of t.rows) {
+      const k = `${String(r.facility).trim().toLowerCase()}|${r.time}`;
+      if (!groups.has(k)) groups.set(k, { facility: String(r.facility).trim(), time: String(r.time).trim(), dates: [] });
+      groups.get(k).dates.push(r.date);
+    }
+    const sorted = [...groups.values()].sort((a, b) => order(a.facility) - order(b.facility) || byName(a.facility, b.facility)
+      || startOfTime(a.time) - startOfTime(b.time) || byName(a.time, b.time));
+    for (const g of sorted) lines.push(`${g.facility}  ${g.dates.map((d) => weekDay(dayFromIso(d))).join(', ')}  ${g.time}`);
+  }
+  if (quiet.length) lines.push(`No sessions booked this week: ${[...quiet].sort(byName).join(', ')}`);
+  const withTeams = (d) => {
+    const teams = (d.teams || []).filter((t, i, all) => all.findIndex((x) => sameText(x, t)) === i).sort(byName);
+    return teams.length ? `${weekDay(d)} (${teams.join(', ')})` : weekDay(d);
+  };
+  if (unrecorded.length) lines.push(`Not recorded: ${[...unrecorded].sort((a, b) => dateNum(a) - dateNum(b)).map(withTeams).join(', ')}`);
+  lines.push(`Total: ${teams.size} ${plural(teams.size, 'team', 'teams')}, ${sessions} ${plural(sessions, 'session', 'sessions')}, ${hrsText(round(hours))}`);
+  lines.push('From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.');
   return lines.join('\n');
+}
+
+// ---------- the Regular Clients tab ----------
+
+// The Agent status of a Regular Clients row (convertSheets' regularRows):
+// whether the agent uses it, and how. `todayIso` = "YYYY-MM-DD"; `inUse`
+// false = the agent is on its last good settings, which do not have this row
+// as typed.
+export function regularStatus(row, { todayIso, inUse = true }) {
+  if (row.problem) return `Problem: ${row.problem} This row is not used until it is fixed.`;
+  let text;
+  if (!inUse) {
+    text = 'Not used yet: a mistake on the Settings, Contacts or Facilities tab (see the Status tab) keeps the agent on its last good settings.';
+  } else if (row.until && row.until < todayIso) {
+    text = `Ended ${row.until.slice(8, 10)}/${row.until.slice(5, 7)}/${row.until.slice(0, 4)}, so not used. Clear Until to bring them back.`;
+  } else if (row.from && row.from > todayIso) {
+    const d = dayFromIso(row.from);
+    text = `Starts ${dayText(d)} ${d.y}.`;
+  } else {
+    const when = `${row.day}s ${minuteSpan(hhmmToMinutes(row.start), hhmmToMinutes(row.end))} at ${row.facility}`;
+    text = row.kind === 'on-request'
+      ? `OK: books when coming - ${when}. Named in the reminders when you book them on Ticqet.`
+      : `OK: plays ${when}. Counted in the weekly report.`;
+  }
+  return text + (row.overlaps || []).map((o) => ` Note: overlaps ${o.client} (${o.day} ${o.start}-${o.end}).`).join('');
 }
 
 // ---------- schedule changes (from the admin, via the sheet) ----------
@@ -359,17 +514,6 @@ export function scheduleChange(c, { updated = false } = {}) {
   const lines = [`${HEAD}: ${pre}Schedule change, ${day}`, c.summary];
   if (c.reason) lines.push(`Reason: ${noDot(c.reason)}.`);
   return lines.join('\n');
-}
-
-// Umuganda is coming: sessions booked during it. `items` = sessions with their
-// facility; `umuganda` = { start, end } in minutes.
-export function umugandaHeadsUp(date, umuganda, items) {
-  return [
-    `${HEAD}: Umuganda on ${dayText(date)}`,
-    `Umuganda is ${minuteSpan(umuganda.start, umuganda.end)}. Booked during Umuganda:`,
-    ...items.map(headsUpLine),
-    'If they move or will not play, add a row on the Schedule Changes tab and tick Email everyone.',
-  ].join('\n');
 }
 
 // A car-free day is coming (the admin wrote it on the Schedule Changes tab):
@@ -416,22 +560,6 @@ export function regularSlotCheck(items, maxLines = 5) {
   return lines.join('\n');
 }
 
-// Regular clients' hours that are OPEN on Ticqet in the coming days - anyone
-// could book them online. `items` = [{ day, facility, client, range }].
-export function openRegularSlots(items) {
-  const byDay = new Map();
-  for (const it of items) {
-    const k = dateNum(it.day);
-    if (!byDay.has(k)) byDay.set(k, { day: it.day, parts: [] });
-    byDay.get(k).parts.push(`${it.facility} ${compactRange(it.range.startHour, it.range.endHour)} ${it.client}${it.hidden ? '' : ' (rest booked)'}`);
-  }
-  const lines = [`${HEAD}: Regular hours not booked on Ticqet`];
-  for (const [, v] of [...byDay].sort((a, b) => a[0] - b[0])) lines.push(`${dayText(v.day)}: ${v.parts.join('; ')}`);
-  if (items.some((it) => it.hidden)) lines.push('The team is not told about a session with nothing booked on Ticqet.');
-  lines.push('Anyone can book these hours online. If the client plays then, block them on Ticqet. If the hours changed, fix the Regular Clients tab. If the client stopped, set an Until date.');
-  return lines.join('\n');
-}
-
 // Many bookings vanished at once - more likely a Ticqet glitch or change than
 // real cancellations, so the team is not alerted.
 export function massRemoval(bookings) {
@@ -466,34 +594,6 @@ export function technicalRecovered(minutesDown) {
   ].join('\n');
 }
 
-// Regular arrangements about to end. `items` = [{ client, until: {y,m,d},
-// daysLeft, hours: "5-a-side Pitch B Mon 6-7PM" }], one per client and end date.
-export function renewals(items) {
-  const when = (n) => (n === 0 ? 'today' : `in ${n} ${plural(n, 'day', 'days')}`);
-  if (items.length === 1) {
-    const it = items[0];
-    return [
-      `${HEAD}: Renewal due`,
-      `${possessive(it.client)} arrangement ends ${dayText(it.until)} (${when(it.daysLeft)}).`,
-      it.hours,
-      'When renewed, update the Until date on the Regular Clients tab. If not, free the hours on Ticqet.',
-    ].join('\n');
-  }
-  const lines = [`${HEAD}: Renewals due`];
-  const byDate = new Map();
-  for (const it of [...items].sort((a, b) => dateNum(a.until) - dateNum(b.until) || a.client.localeCompare(b.client))) {
-    const k = dateNum(it.until);
-    if (!byDate.has(k)) byDate.set(k, { it, list: [] });
-    byDate.get(k).list.push(it);
-  }
-  for (const { it, list } of byDate.values()) {
-    lines.push(`Ending ${dayText(it.until)} (${when(it.daysLeft)}):`);
-    for (const x of list) lines.push(`${x.client} - ${x.hours}`);
-  }
-  lines.push('When renewed, update the Until dates on the Regular Clients tab. If not, free the hours on Ticqet.');
-  return lines.join('\n');
-}
-
 // The daily message limit was reached - a safety stop against runaway costs.
 export function sendCapReached(cap) {
   return [
@@ -516,6 +616,58 @@ export function alertsPaused(sent, cap) {
 // Held admin notes from the night, as one morning message.
 export function adminOvernight(lines) {
   return [`${HEAD}: Overnight checks`, ...lines].join('\n');
+}
+
+// The admin's one email each morning, after the morning update. Only the
+// sections with something in them; null when there is nothing to say.
+//   overnight   lines held by quiet hours (checks, mass removal, Ticqet back)
+//   blocks      [{ facility, date: iso, startHour, endHour, client }]: exact
+//               blocks, for later dates, of slots listed as open
+//   open        [{ day, facility, client, range, hidden }]: regular hours not
+//               booked on Ticqet (hidden = nothing booked, left out for the team)
+//   renewals    [{ client, until, daysLeft, hours }]
+//   umuganda    { date, span: { start, end }, items: [session] } or null
+//   rowProblems [{ row, client, problem }]: Regular Clients rows to fix
+export function adminNotes({ overnight = [], blocks = [], open = [], renewals = [], umuganda = null, rowProblems = [] } = {}) {
+  const lines = [`${HEAD}: Admin notes`];
+  if (overnight.length) lines.push('Overnight:', ...overnight);
+  if (blocks.length) {
+    lines.push('Check these were your blocks:');
+    for (const b of blocks) lines.push(`${b.facility}, ${dayText(dayFromIso(b.date))}, ${formatRange(b.startHour, b.endHour)}: ${b.client}`);
+  }
+  if (open.length) {
+    lines.push('Regular hours not booked on Ticqet:');
+    const byDay = new Map();
+    for (const it of open) {
+      const k = dateNum(it.day);
+      if (!byDay.has(k)) byDay.set(k, { day: it.day, parts: [] });
+      byDay.get(k).parts.push(`${it.facility} ${compactRange(it.range.startHour, it.range.endHour)} ${it.client}${it.hidden ? '' : ' (rest booked)'}`);
+    }
+    for (const [, v] of [...byDay].sort((a, b) => a[0] - b[0])) lines.push(`${dayText(v.day)}: ${v.parts.join('; ')}`);
+  }
+  if (renewals.length) {
+    lines.push('Renewals due:');
+    const when = (n) => (n === 0 ? 'today' : `in ${n} ${plural(n, 'day', 'days')}`);
+    const byDate = new Map();
+    for (const it of [...renewals].sort((a, b) => dateNum(a.until) - dateNum(b.until) || a.client.localeCompare(b.client))) {
+      const k = dateNum(it.until);
+      if (!byDate.has(k)) byDate.set(k, { it, list: [] });
+      byDate.get(k).list.push(it);
+    }
+    for (const { it, list } of byDate.values()) {
+      lines.push(`Ending ${dayText(it.until)} (${when(it.daysLeft)}):`);
+      for (const x of list) lines.push(`${x.client} - ${x.hours}`);
+    }
+  }
+  if (umuganda && umuganda.items.length) {
+    lines.push(`Umuganda on ${dayText(umuganda.date)}, ${minuteSpan(umuganda.span.start, umuganda.span.end)}:`);
+    lines.push(...umuganda.items.map(headsUpLine));
+  }
+  if (rowProblems.length) {
+    lines.push('Regular Clients rows to fix:');
+    for (const p of rowProblems) lines.push(`Row ${p.row}${p.client ? ` (${p.client})` : ''}: ${p.problem}`);
+  }
+  return lines.length > 1 ? lines.join('\n') : null;
 }
 
 // The setup sheet has a mistake. The agent keeps the last good settings.
@@ -545,6 +697,23 @@ export function welcome({ channelName, facilities, courtName, dailyTime, adminNa
     `You will now get ${names} alerts${via(channelName)}: new Ticqet bookings, a daily update at ${dailyTime}, and reminders for attendants.`,
     `This is a trial. Tell ${adminName} if anything is wrong or missing.`,
   ].join('\n');
+}
+
+// Once, to everyone, when this version starts: what changed in the emails.
+export function whatsNew({ confirmMinutes = 5, instantAlertDays = 2, reminderMinutes = [60], adminName = 'the admin' } = {}) {
+  const lines = [`${HEAD}: Booking emails have changed`];
+  if (confirmMinutes > 0) {
+    lines.push(`A new booking is now emailed only after it has stayed on Ticqet for ${confirmMinutes} ${plural(confirmMinutes, 'minute', 'minutes')}, so you will no longer get "new booking" and then "cancelled".`);
+  }
+  const which = instantAlertDays <= 1 ? 'today' : instantAlertDays === 2 ? 'today and tomorrow' : `the next ${instantAlertDays} days`;
+  lines.push(`Only bookings for ${which} are emailed straight away; later ones are in the morning update.`);
+  const mins = [...reminderMinutes];
+  if (!mins.length) lines.push('Regular teams are named in the daily update.');
+  else if (mins.length === 1) lines.push(`Regular teams are named in the daily update and the reminders, and attendants get one reminder, ${mins[0]} minutes before.`);
+  else lines.push(`Regular teams are named in the daily update and the reminders, and attendants get reminders ${joinNames(mins.map(String))} minutes before.`);
+  lines.push('The free slots email is now a timetable.');
+  lines.push(`Tell ${adminName} if anything looks wrong.`);
+  return lines.join('\n');
 }
 
 // Sent once to everyone when facilities are added to an agent already running.

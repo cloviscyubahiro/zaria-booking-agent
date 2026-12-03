@@ -28,7 +28,7 @@ import { log, recent } from './logger.js';
 // Filled in at build time from the local config: regular clients, contact
 // names, roles and ticks (never phone numbers), and schedule changes. Used
 // only to pre-fill new tabs, and the rows of facilities that have none yet.
-const PREFILL = typeof __ZARIA_DEFAULTS__ !== 'undefined' ? __ZARIA_DEFAULTS__ : { regulars: [], contacts: [], changes: [], regularFixes: [] };
+const PREFILL = typeof __ZARIA_DEFAULTS__ !== 'undefined' ? __ZARIA_DEFAULTS__ : { regulars: [], contacts: [], changes: [], regularFixes: [], weeklyReportTo: '' };
 
 // Here the agent runs every 5 minutes instead of continuously, so it alerts on
 // the first sighting of a change (no settle wait), lets reminders go out up to
@@ -47,18 +47,37 @@ const ready = (c) => {
   return { settings, regulars: cleanRegulars(c.regulars, settings.facilities), contacts: cleanContacts(c.contacts) };
 };
 
-// The config from the sheet - or, if the sheet has mistakes, the last good one,
-// so a typo never stops the alerts. Schedule changes always come from the
+// The config from the sheet - or, if the Settings, Contacts or Facilities tab
+// has mistakes, the last good one (`fallback`), so a typo never stops the
+// alerts. Schedule changes and Regular Clients problems always come from the
 // sheet as it is now (a mistake there only affects its own row).
+// `regularRows`: the Regular Clients rows as typed, for their Agent status.
 function loadConfig(ss, props) {
   const res = convertSheets(sheets.readConfigSheets(ss), BASE_SETTINGS);
+  const fromSheet = { changes: res.changes, regularProblems: res.regularProblems || [] };
   if (!res.errors.length) {
     props.set('lastGoodConfig', { settings: res.settings, regulars: res.regulars, contacts: res.contacts });
-    return { cfg: { ...ready(res), changes: res.changes }, errors: [], warnings: res.warnings };
+    return { cfg: { ...ready(res), ...fromSheet }, errors: [], warnings: res.warnings, regularRows: res.regularRows || [], fallback: false };
   }
   const last = props.get('lastGoodConfig', null);
   if (!last) throw new Error(`The sheet has mistakes and there are no earlier good settings to use: ${res.errors.join(' ')}`);
-  return { cfg: { ...ready(last), changes: res.changes }, errors: res.errors, warnings: res.warnings };
+  return { cfg: { ...ready(last), ...fromSheet }, errors: res.errors, warnings: res.warnings, regularRows: res.regularRows || [], fallback: true };
+}
+
+// The first date of the Played rows the engine is given (the weekly report
+// covers the 7 days before the report day): 14 days ago.
+function playedSince(cfg) {
+  const n = nowInZone(cfg.settings.timezone);
+  return new Date(Date.UTC(n.y, n.m - 1, n.d - 14)).toISOString().slice(0, 10);
+}
+
+// The Agent status of each Regular Clients row: Map(sheet row -> text). On the
+// last good settings, a row is in use only if those settings have it as typed.
+function regularStatuses(cfg, rows, fallback) {
+  const todayIso = isoDate(nowInZone(cfg.settings.timezone));
+  const key = (r) => [r.client, r.facility, r.day, r.start, r.end].map((v) => String(v ?? '').trim().toLowerCase()).join('|');
+  const used = new Set(cfg.regulars.map(key));
+  return new Map(rows.map((r) => [r.row, fmt.regularStatus(r, { todayIso, inUse: !fallback || used.has(key(r)) })]));
 }
 
 // The settings to upgrade the sheet with: the last good ones, else the defaults.
@@ -96,7 +115,7 @@ async function reportConfigErrors(cfg, sender, errors, runtime) {
   for (const to of recipients(cfg, 'admin')) await sender.send({ to, text: fmt.configProblem(errors), kind: 'config-error' });
 }
 
-function statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes }) {
+function statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes, report }) {
   const day = cfg ? isoDate(nowInZone(cfg.settings.timezone)) : '';
   const messages = props.get('jobs', {})[`sent|${day}`] || 0;
   let left = '?';
@@ -116,6 +135,7 @@ function statusRows({ cfg, runtime, props, configErrors, warnings, failure, even
     ['Watching', cfg ? `${joinNames(cfg.settings.facilities.map((f) => f.name))} - the next ${cfg.settings.watch.windowDays} days` : '?'],
     ['Messages today', String(messages)],
     ['Emails this Google account can still send today', String(left)],
+    ['Weekly report', report || '?'],
     ['Event days ahead (2 weeks)', events.length ? events.join('\n') : 'None'],
     ['Schedule changes ahead', upcoming.length ? `${upcoming.length} (see the Schedule Changes tab)` : changes ? 'None' : '?'],
     ['Mistakes in the sheet', configErrors.length ? configErrors.join('\n') : 'None'],
@@ -140,6 +160,8 @@ export async function runAgent() {
   let engine = null;
   let configErrors = [];
   let warnings = [];
+  let regularRows = null;
+  let fallback = false;
   let failure = null;
   recent.length = 0;
   store.begin(props);
@@ -151,7 +173,12 @@ export async function runAgent() {
     for (const done of upgrade.done) log.info(`[setup] ${done}`);
     if (upgrade.done.length) props.set('sheetUpdated', { at: Date.now(), done: upgrade.done });
     for (const problem of upgrade.failed) log.error(`[setup] could not update the sheet (${problem}) - the agent carries on`);
-    ({ cfg, errors: configErrors, warnings } = loadConfig(ss, props));
+    ({ cfg, errors: configErrors, warnings, regularRows, fallback } = loadConfig(ss, props));
+    try {
+      store.setPlayed(sheets.readPlayed(ss, playedSince(cfg)));
+    } catch (e) {
+      log.error(`[run] could not read the Played tab: ${e.message}`);
+    }
     const sender = makeSender(cfg, previewItems);
 
     source = new TicqetRest({ settings: cfg.settings, http: UrlFetchApp, state: runtime });
@@ -183,15 +210,21 @@ export async function runAgent() {
       }
     };
     safely('write the Bookings Log', () => sheets.appendBookingLog(ss, store.takeBookingLog(), source ? source.createTimes : new Map(), cfg));
+    safely('write the Played tab', () => sheets.appendPlayedRows(ss, store.takePlayed()));
     safely('write the Preview tab', () => sheets.appendPreview(ss, previewItems));
     if (engine) safely('update the Schedule Changes tab', () => sheets.writeChangeStatuses(ss, engine.changeStatus));
+    if (cfg && regularRows) safely('update the Regular Clients tab', () => sheets.writeRegularStatuses(ss, regularStatuses(cfg, regularRows, fallback)));
     props.set('runtime', runtime);
     safely('save the agent\'s memory', () => props.flush());
     let events = [];
     try {
       events = engine ? engine.upcomingEvents(14) : [];
     } catch { /* status only */ }
-    safely('update the Status tab', () => sheets.writeStatus(ss, statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes: !!engine })));
+    let report = null;
+    try {
+      report = engine ? engine.reportStatus() : null;
+    } catch { /* status only */ }
+    safely('update the Status tab', () => sheets.writeStatus(ss, statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes: !!engine, report })));
     lock.releaseLock();
   }
 }
@@ -235,11 +268,47 @@ export async function sendTestEmail() {
   ss.toast(msg, 'Zaria Agent - test email', 20);
 }
 
+// The menu's "Send the weekly report again": after a correction on the Played
+// tab, the report of the latest week goes out once more.
+export async function sendWeeklyReportNow() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    ss.toast('The agent is busy checking Ticqet. Try again in a minute.', 'Zaria Agent - weekly report', 20);
+    return;
+  }
+  const props = new Props(PropertiesService.getScriptProperties());
+  const previewItems = [];
+  recent.length = 0;
+  store.begin(props);
+  let msg;
+  try {
+    const { cfg } = loadConfig(ss, props);
+    store.setPlayed(sheets.readPlayed(ss, playedSince(cfg)));
+    const sender = makeSender(cfg, previewItems);
+    const engine = new Engine({ cfg, source: { get: () => undefined }, sender });
+    const { sent, to } = await engine.sendWeeklyReport({ force: true });
+    sheets.appendPreview(ss, previewItems);
+    props.flush();
+    if (!to.length) msg = 'No address: fill in "Weekly report to" on the Settings tab.';
+    else if (cfg.settings.channel === 'preview') msg = 'Channel is Preview: the weekly report is on the Preview tab, not sent.';
+    else msg = `Weekly report sent to ${sent} ${sent === 1 ? 'address' : 'addresses'}.`;
+  } catch (err) {
+    log.error(`[report] ${err.stack || err.message}`);
+    msg = `The weekly report could not be sent: ${err.message}`;
+  } finally {
+    lock.releaseLock();
+  }
+  log.info(`[report] ${msg}`);
+  ss.toast(msg, 'Zaria Agent - weekly report', 20);
+}
+
 export function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('Zaria Agent')
     .addItem('Check Ticqet now', 'runAgent')
     .addItem('Send me a test email', 'sendTestEmail')
+    .addItem('Send the weekly report again', 'sendWeeklyReportNow')
     .addSeparator()
     .addItem('Set up / repair', 'setup')
     .addToUi();

@@ -1,6 +1,7 @@
 // The Google Sheet: the tabs the team edits (Schedule Changes, Contacts,
 // Regular Clients, Settings, Facilities) and the tabs the agent writes (Status,
-// Bookings Log, Preview, and the "Agent status" column of Schedule Changes).
+// Bookings Log, Preview, and the "Agent status" columns of Schedule Changes
+// and Regular Clients).
 // setupTabs() only creates tabs that are missing, and the upgrade steps only
 // add what an older sheet lacks, so nothing the team typed is overwritten.
 
@@ -8,11 +9,13 @@ import { nowInZone, dayFromLabel, shortDate, isoDate } from '../../src/time.js';
 import { slotsToRanges, rangesText } from '../../src/bookings.js';
 import { matchRegular } from '../../src/regulars.js';
 import { resolveFacility, nameKey } from '../../src/facilities.js';
+import { toISODate } from '../../src/workbook.js';
 
 export const TABS = {
   status: 'Status',
   changes: 'Schedule Changes',
   log: 'Bookings Log',
+  played: 'Played',
   contacts: 'Contacts',
   regulars: 'Regular Clients',
   settings: 'Settings',
@@ -62,6 +65,7 @@ const WHAT = {
   added: 'New booking',
   removed: 'Cancelled / freed',
   changed: 'Hours changed',
+  'gone-unconfirmed': 'Gone before it was confirmed - nobody told',
 };
 
 const hoursText = (slots) => rangesText(slotsToRanges(slots)).replace(/ \(\d+ hrs?\)$/, '');
@@ -88,7 +92,7 @@ export function appendBookingLog(ss, entries, createTimes, cfg = null) {
     const day = dayFromLabel(e.date);
     const slots = e.event === 'changed' ? e.to : e.slots || [];
     const time = e.event === 'changed' ? `was ${hoursText(e.from)}, now ${hoursText(e.to)}` : hoursText(slots);
-    const created = createTimes.get(e.id);
+    const created = e.created || createTimes.get(e.id); // a hold that is gone is no longer on Ticqet
     const facility = e.facility || (cfg ? cfg.settings.court.name : '');
     const isEvent = eventHours > 0 && new Set(slots.map(Number)).size >= eventHours;
     const regular = isEvent ? '' : e.regular || (cfg && day ? matchRegular({ slots: slots.map(Number) }, cfg.regulars, day, facility, cfg.changes || []) : null);
@@ -145,6 +149,71 @@ export function writeChangeStatuses(ss, statuses) {
   if (changed && out.length) sh.getRange(hi + 2, col + 1, out.length, 1).setValues(out);
 }
 
+// The "Agent status" column of the Regular Clients tab: whether the agent uses
+// each row, and how. `statuses` = Map(sheet row -> text). Only the cells that
+// changed are written.
+export function writeRegularStatuses(ss, statuses) {
+  const sh = ss.getSheetByName(TABS.regulars);
+  if (!sh || !statuses) return;
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'client');
+  if (hi < 0) return;
+  const col = values[hi].map(norm).findIndex((h) => h.startsWith('agent status'));
+  if (col < 0) return;
+  for (let i = hi + 1; i < values.length; i++) {
+    const text = statuses.get(i + 1) || '';
+    if (String(values[i][col] ?? '') !== text) sh.getRange(i + 1, col + 1).setValue(text);
+  }
+}
+
+// The Played rows recorded during the run, below the last row. Dates are date
+// cells at noon UTC, which is the same calendar day in Kigali.
+export function appendPlayedRows(ss, rows) {
+  if (!rows || !rows.length) return;
+  const sh = ss.getSheetByName(TABS.played);
+  if (!sh) return;
+  const at = Math.max(sh.getLastRow(), 4) + 1;
+  const values = rows.map((r) => {
+    const [y, m, d] = r.date.split('-').map(Number);
+    return [new Date(Date.UTC(y, m - 1, d, 12)), r.day, r.facility, r.client, r.time, r.hours, r.played, r.note || ''];
+  });
+  playedFormats(sh, at, values.length);
+  sh.getRange(at, 1, values.length, 8).setValues(values);
+}
+
+// The Played tab's rows dated `sinceIso` or later, as the weekly report reads
+// them: a date cell or a date typed as text, Played "Yes" (or "y") or not, and
+// the hours as typed ("1,5" is 1.5). Rows without a team are skipped.
+export function readPlayed(ss, sinceIso) {
+  const sh = ss.getSheetByName(TABS.played);
+  if (!sh) return [];
+  const tz = ss.getSpreadsheetTimeZone() || ZONE;
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'date');
+  if (hi < 0) return [];
+  const head = values[hi].map(norm);
+  const c = Object.fromEntries(['date', 'day', 'facility', 'team', 'time', 'hours', 'played', 'note'].map((k) => [k, head.indexOf(k)]));
+  const text = (r, k) => (c[k] >= 0 ? String(r[c[k]] ?? '').trim() : '');
+  const out = [];
+  for (const r of values.slice(hi + 1)) {
+    const v = c.date >= 0 ? r[c.date] : '';
+    const date = isDate(v) ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : toISODate(v);
+    if (!date || date < sinceIso || !text(r, 'team')) continue;
+    const hours = parseFloat(text(r, 'hours').replace(',', '.'));
+    out.push({
+      date,
+      day: text(r, 'day'),
+      facility: text(r, 'facility'),
+      client: text(r, 'team'),
+      time: text(r, 'time'),
+      hours: Number.isNaN(hours) ? 0 : hours,
+      played: /^\s*y(es)?\s*$/i.test(text(r, 'played')) ? 'Yes' : 'No',
+      note: text(r, 'note'),
+    });
+  }
+  return out;
+}
+
 // ---------- setup ----------
 
 function header(sh, row, labels, widths) {
@@ -161,6 +230,22 @@ function title(sh, text, note) {
 
 const list = (values) => SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(false).build();
 
+// Played: Yes or No, other values allowed (they count as No).
+const yesNoList = () => SpreadsheetApp.newDataValidation().requireValueInList(['Yes', 'No'], true).setAllowInvalid(true).build();
+
+// Played rows: dates as dd/mm/yyyy, the text columns as text ("5-7 PM" is not
+// a time), and the Yes/No list.
+function playedFormats(sh, row, rows) {
+  sh.getRange(row, 1, rows, 1).setNumberFormat('dd/mm/yyyy');
+  sh.getRange(row, 2, rows, 4).setNumberFormat('@');
+  sh.getRange(row, 8, rows, 1).setNumberFormat('@');
+  sh.getRange(row, 7, rows, 1).setDataValidation(yesNoList());
+}
+
+// The Type of a regular client: a drop-down that still takes other values.
+const typeList = () => SpreadsheetApp.newDataValidation().requireValueInList(['Monthly', 'Books when coming'], true)
+  .setAllowInvalid(true).setHelpText('Monthly: blocked on Ticqet for the month. Books when coming: booked on Ticqet when they confirm.').build();
+
 // Column titles for the two reminders, e.g. "Reminder 1 (60 min before)". The
 // agent finds the columns by their start ("Reminder 1"), so the rest is a label.
 function reminderLabels(settings) {
@@ -171,7 +256,19 @@ function reminderLabels(settings) {
 // "2026-10-10" -> "10/10/2026", as dates are typed in Rwanda.
 const dmy = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '');
 
+// A date cell as "YYYY-MM-DD": a Date (in the sheet's time zone), or text
+// typed as 31/10/2026 or 2026-10-31.
+function isoOfCell(v, tz) {
+  if (isDate(v)) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  const s = String(v ?? '').trim();
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? `${m[3]}-${pad(m[2])}-${pad(m[1])}` : s;
+}
+
 const FACILITIES_NOTE = 'Every facility with Watch = Yes is watched. The Ticqet ID is the code at the end of its link on ticqet.rw.';
+const PLAYED_NOTE = 'One row per regular team\'s usual session, written each night. Played = Yes when their slot was booked on Ticqet. Before the Monday report, change Played to No if a team did not come, or to Yes if they played without a booking.';
+const REGULARS_NOTE_V1 = 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.';
+const REGULARS_NOTE = 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.';
 const CHANGES_NOTE_V1 = 'For one-off changes: car-free day, Umuganda, an event, a team not coming. New time like 12:00-14:00, or Cancelled; leave it empty for a note. Tick Email everyone when the row is ready - the agent emails it within 5 minutes and uses it in reminders and the daily update.';
 const CHANGES_NOTE = 'One-off changes. A team moves: Client + New time like 12:00-14:00 (or Cancelled). A note: leave New time empty. Car-free day: the Date + "Car-free day" as the message. A booking made by mistake: Facility + its hours in New time + "Ignore" in the message. Tick Email everyone when a row is ready (Ignore rows are never emailed).';
 
@@ -180,6 +277,12 @@ const SETTING_ROWS_ADDED = [
   ['Umuganda (last Saturday of the month)', (s) => (s.umuganda ? `${s.umuganda.start}-${s.umuganda.end}` : ''), 'Shown in the daily update. The admin hears 3 days before about sessions booked during Umuganda. Empty = off.'],
   ['Car-free day hours', (s) => (s.carFreeDay ? `${s.carFreeDay.start}-${s.carFreeDay.end}` : '07:00-10:00'), 'Its date changes, so add each car-free day on the Schedule Changes tab (Date, and Car-free day as the message). Shown in the daily update; the admin hears up to 3 days before about sessions booked during it.'],
   ['Free slots: opening hours', (s) => (s.openingHours ? `${s.openingHours.start}-${s.openingHours.end}` : '08:00-23:00'), 'The hours the facilities can be booked. Each morning, the people ticked in the Free slots column (Contacts tab) get the free hours between these times, for 7 days. 00:00 = midnight.'],
+  ['Announce a new booking after (minutes)', (s) => String(s.confirmMinutes ?? 5), 'A new booking is emailed only after it has stayed on Ticqet this long. If it disappears first (an unpaid hold), nobody is told. 0 = straight away.'],
+  ['Email bookings straight away for the next (days)', (s) => String(s.instantAlertDays ?? 2), "2 = today and tomorrow. Bookings further ahead are listed in the next morning's update."],
+  // The address comes from the build (local config), never from the code.
+  ['Weekly report to', (s, p = {}) => (s.weeklyReportTo || []).join(', ') || p.weeklyReportTo || '', 'Who gets the Monday report of the regular teams who played, for invoicing. Several addresses: separate them with commas. Empty = no report.'],
+  ['Weekly report day', (s) => s.weeklyReportDay || 'Monday', 'The report covers the 7 days before this day.'],
+  ['Weekly report time', (s) => s.weeklyReportTime || '08:00', '24-hour time, like 08:00.'],
 ];
 
 const BUILDERS = {
@@ -213,6 +316,13 @@ const BUILDERS = {
     sh.getRange('G:I').setNumberFormat('@');
   },
 
+  [TABS.played](sh) {
+    title(sh, 'Regular teams\' sessions', PLAYED_NOTE);
+    sh.getRange(2, 1).setWrap(false);
+    header(sh, 4, ['Date', 'Day', 'Facility', 'Team', 'Time', 'Hours', 'Played', 'Note'], [95, 50, 170, 160, 110, 60, 70, 320]);
+    playedFormats(sh, 5, 1000);
+  },
+
   [TABS.contacts](sh, defaults) {
     title(sh, 'Who gets the emails', 'One person per row. Tick what each person gets. Admin alerts = possible double-bookings, technical problems, regular hours left open on Ticqet. Free slots = each morning, the hours still free to offer clients.');
     const [m1, m2] = reminderLabels(defaults.settings);
@@ -233,11 +343,13 @@ const BUILDERS = {
   },
 
   [TABS.regulars](sh, defaults) {
-    title(sh, 'Regular clients (booked directly with Zaria)', 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.');
-    header(sh, 4, ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'], [150, 170, 110, 70, 70, 100, 100, 100]);
+    title(sh, 'Regular clients (booked directly with Zaria)', REGULARS_NOTE);
+    header(sh, 4, ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until', 'Agent status'], [150, 170, 110, 70, 70, 100, 100, 100, 420]);
     sh.getRange(5, 4, 100, 2).setNumberFormat('@');
     sh.getRange(5, 7, 100, 2).setNumberFormat('@');
     sh.getRange(5, 3, 100, 1).setDataValidation(list(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']));
+    sh.getRange(5, 6, 100, 1).setDataValidation(typeList());
+    sh.getRange(5, 9, 100, 1).setFontColor(GREY).setWrap(true);
     const rows = defaults.regulars.map((r) => [r.client, r.facility || '', r.day, r.start, r.end, r.type || '', dmy(r.from), dmy(r.until)]);
     if (rows.length) sh.getRange(5, 1, rows.length, 8).setValues(rows);
   },
@@ -263,7 +375,7 @@ const BUILDERS = {
       ['Max separate alerts', String(s.maxAlertsAtOnce), 'More new bookings at once than this become one summary email.'],
       ['Max messages per day', String(s.maxMessagesPerDay), 'Safety limit. A free Google account can email at most 100 people a day.'],
       ['Send welcome message', s.sendWelcome ? 'Yes' : 'No', 'One welcome email to everyone when Channel changes.'],
-      ...SETTING_ROWS_ADDED.map(([label, value, what]) => [label, value(s), what]),
+      ...SETTING_ROWS_ADDED.map(([label, value, what]) => [label, value(s, defaults), what]),
     ];
     sh.getRange(4, 2, rows.length, 1).setNumberFormat('@');
     sh.getRange(4, 1, rows.length, 3).setValues(rows);
@@ -287,7 +399,7 @@ const BUILDERS = {
   },
 };
 
-const ORDER = [TABS.status, TABS.changes, TABS.log, TABS.contacts, TABS.regulars, TABS.settings, TABS.facilities, TABS.preview];
+const ORDER = [TABS.status, TABS.changes, TABS.log, TABS.played, TABS.contacts, TABS.regulars, TABS.settings, TABS.facilities, TABS.preview];
 
 // Create every missing tab, in order. Returns the names of the tabs created.
 export function setupTabs(ss, defaults) {
@@ -412,7 +524,7 @@ export function upgradeFacilities(ss, known) {
 }
 
 // Add the settings rows newer versions read, with their default values.
-export function upgradeSettings(ss, settings) {
+export function upgradeSettings(ss, settings, prefill = {}) {
   const sh = ss.getSheetByName(TABS.settings);
   if (!sh) return [];
   const values = sh.getDataRange().getValues();
@@ -421,11 +533,73 @@ export function upgradeSettings(ss, settings) {
   const missing = SETTING_ROWS_ADDED.filter(([label]) => !labels.some((l) => l.startsWith(norm(label).split(/[:(]/)[0].trim())));
   if (!missing.length) return [];
   const at = sh.getLastRow() + 1;
-  const rows = missing.map(([label, value, what]) => [label, value(settings), what]);
+  const rows = missing.map(([label, value, what]) => [label, value(settings, prefill), what]);
   sh.getRange(at, 2, rows.length, 1).setNumberFormat('@');
   sh.getRange(at, 1, rows.length, 3).setValues(rows);
   sh.getRange(at, 3, rows.length, 1).setWrap(true).setFontColor(GREY);
   return missing.map(([label]) => `Settings: added "${label}"`);
+}
+
+// The team asked for one reminder, 60 minutes before. A sheet that still has
+// the old second reminder (15) has it emptied - once, so a value typed later
+// stays.
+export function clearReminder2(ss, props) {
+  const steps = new Set(props.get('sheetUpgrades', []));
+  if (steps.has('reminder2-cleared')) return [];
+  const out = [];
+  const sh = ss.getSheetByName(TABS.settings);
+  if (sh) {
+    const values = sh.getDataRange().getValues();
+    const i = values.findIndex((r) => norm(r[0]).startsWith('attendant reminder 2'));
+    if (i >= 0 && String(values[i][1]).trim() === '15') {
+      sh.getRange(i + 1, 2).setValue('');
+      out.push('Settings: emptied "Attendant reminder 2" - one reminder, 60 minutes before');
+    }
+  }
+  steps.add('reminder2-cleared');
+  props.set('sheetUpgrades', [...steps]);
+  return out;
+}
+
+// Regular Clients tabs made before the Type list and the Agent status column
+// get them, and the newer note at the top (only while row 2 still has the old
+// wording). Every run; nothing to do once everything is there.
+export function upgradeRegularClients(ss, props) {
+  const sh = ss.getSheetByName(TABS.regulars);
+  if (!sh) return [];
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'client');
+  if (hi < 0) return [];
+  const head = values[hi].map(norm);
+  const hasStatus = head.some((h) => h.startsWith('agent status'));
+  const out = [];
+  const steps = new Set(props.get('sheetUpgrades', []));
+  if (!steps.has('regular-type-list')) {
+    // A tab that already has the Agent status column was made by this version,
+    // with the list: only remember that.
+    const cType = head.indexOf('type');
+    if (cType >= 0 && !hasStatus) {
+      sh.getRange(hi + 2, cType + 1, 100, 1).setDataValidation(typeList());
+      out.push('Regular Clients: Type now offers Monthly or Books when coming');
+    }
+    steps.add('regular-type-list');
+    props.set('sheetUpgrades', [...steps]);
+  }
+  if (!hasStatus) {
+    let last = head.length;
+    while (last > 0 && !head[last - 1]) last -= 1;
+    const col = last + 1; // 1-based, right after the last header
+    sh.getRange(hi + 1, col).setValue('Agent status')
+      .setFontWeight('bold').setFontColor('#ffffff').setBackground(NAVY).setWrap(true);
+    sh.getRange(hi + 2, col, 100, 1).setFontColor(GREY).setWrap(true);
+    sh.setColumnWidth(col, 420);
+    out.unshift('Regular Clients: added the Agent status column');
+  }
+  if (String((values[1] || [])[0] ?? '').trim() === REGULARS_NOTE_V1) {
+    sh.getRange(2, 1).setValue(REGULARS_NOTE);
+    out.push('Regular Clients: new note at the top');
+  }
+  return out;
 }
 
 // Logs made when only the court was watched get a Facility column (all their
@@ -486,8 +660,11 @@ export function prefillRegulars(ss, regulars, props, known = []) {
 //   { id, change: {client, facility, day, start, end}, to: {start, end} }
 //   { id, remove: {client, facility, day, start, end} }
 //   { id, add: {client, facility, day, start, end, type, from, until} }
+//   { id, clearDates: {facilities: [name], from, until} }
 // A change or removal only touches rows that still have exactly those values;
-// an addition is skipped if the client already has a row that day there.
+// an addition is skipped if the client already has a row that day there;
+// clearDates empties, at those facilities, a From equal to `from` and an Until
+// equal to `until` (ISO dates; the cells may hold dates or text).
 // Returns what was done, in words.
 export function applyRegularFixes(ss, fixes, props, known = []) {
   const sh = ss.getSheetByName(TABS.regulars);
@@ -549,6 +726,21 @@ export function applyRegularFixes(ss, fixes, props, known = []) {
       }
       next += 1;
       out.push(`Regular Clients: added ${label(a)} ${a.start}-${a.end}`);
+    } else if (f.clearDates) {
+      const x = f.clearDates;
+      const at = (x.facilities || []).map(fac);
+      let n = 0;
+      for (const { r, row } of rows.filter((y) => !drop.includes(y.row) && at.includes(fac(y.r[c.facility])))) {
+        let cleared = false;
+        for (const [k, iso] of [['from', x.from], ['until', x.until]]) {
+          if (!iso || c[k] < 0 || isoOfCell(r[c[k]], tz) !== iso) continue;
+          sh.getRange(row, c[k] + 1).setValue('');
+          r[c[k]] = '';
+          cleared = true;
+        }
+        if (cleared) n += 1;
+      }
+      if (n) out.push(`Regular Clients: cleared From ${dmy(x.from)} and Until ${dmy(x.until)} on ${n} ${n === 1 ? 'row' : 'rows'} at ${(x.facilities || []).join(', ')}`);
     }
   }
   for (const row of drop.sort((a, b) => b - a)) sh.deleteRows(row, 1); // bottom up, so row numbers stay right
@@ -574,8 +766,7 @@ export function prefillChanges(ss, changes, props) {
   const col = (name) => head.findIndex((h) => h.startsWith(name));
   const c = { date: col('date'), facility: col('facility'), client: col('client'), newTime: col('new time'), reason: col('reason'), email: col('email') };
   if (Object.values(c).some((i) => i < 0)) return out;
-  const isoOf = (v) => (isDate(v) ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(v).trim())
-    ? String(v).trim().replace(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/, (_, d, m, y) => `${y}-${pad(m)}-${pad(d)}`) : String(v ?? '').trim());
+  const isoOf = (v) => isoOfCell(v, tz);
   const keyOf = (x) => ['date', 'facility', 'client', 'newTime', 'reason'].map((k) => nameKey(x[k])).join('|');
   const rows = values.slice(hi + 1);
   const present = new Set(rows.map((r) => keyOf({ date: isoOf(r[c.date]), facility: r[c.facility], client: r[c.client], newTime: r[c.newTime], reason: r[c.reason] })));
@@ -637,10 +828,12 @@ export function upgradeSheet(ss, { settings, prefill, props }) {
   step('Contacts', () => (upgradeContacts(ss, settings) ? 'Contacts: reminders now have one column each' : []));
   step('Contacts (free slots)', () => upgradeContactsFreeSlots(ss, prefill.contacts || []));
   step('Facilities', () => upgradeFacilities(ss, known));
-  step('Settings', () => upgradeSettings(ss, settings));
+  step('Settings', () => upgradeSettings(ss, settings, prefill));
+  step('Settings (one reminder)', () => clearReminder2(ss, props));
   step('Bookings Log', () => upgradeBookingsLog(ss, settings.court.name));
   step('Regular Clients', () => prefillRegulars(ss, prefill.regulars || [], props, known));
   step('Regular Clients (timetable changes)', () => applyRegularFixes(ss, prefill.regularFixes || [], props, known));
+  step('Regular Clients (Type, Agent status)', () => upgradeRegularClients(ss, props));
   step('Schedule Changes', () => prefillChanges(ss, prefill.changes || [], props));
   step('drop-down lists', () => {
     const steps = new Set(props.get('sheetUpgrades', []));

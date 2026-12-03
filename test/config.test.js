@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.ZARIA_QUIET = '1';
-const { normalizePhone, normalizeEmail, withDefaults, cleanContacts, cleanRegulars, recipients, normalizeChannel } = await import('../src/config.js');
+const { normalizePhone, normalizeEmail, withDefaults, cleanContacts, cleanRegulars, recipients, normalizeChannel, regularKind } = await import('../src/config.js');
 
 const PITCH_A = { name: '5-a-side Pitch A', ticqetEventId: 'MX9KuPLIoNeBGlskCFba' };
 
@@ -105,4 +105,49 @@ test('contacts by email: each channel uses the right address, duplicates merge',
   assert.deepEqual(recipients(sms, 'team'), ['+250780000003'], 'email-only contact gets nothing by SMS');
   const preview = { contacts, settings: { channel: 'preview' } };
   assert.deepEqual(recipients(preview, 'everyone').sort(), ['+250780000002', '+250780000003', 'team@zaria.rw']);
+});
+
+test('new settings: defaults and checks', () => {
+  const s = withDefaults({});
+  assert.equal(s.confirmMinutes, 5);
+  assert.equal(s.instantAlertDays, 2);
+  assert.deepEqual(s.weeklyReportTo, []);
+  assert.equal(s.weeklyReportDay, 'Monday');
+  assert.equal(s.weeklyReportTime, '08:00');
+  assert.equal(withDefaults({ confirmMinutes: 0 }).confirmMinutes, 0, '0 = straight away');
+  assert.equal(withDefaults({ instantAlertDays: 14 }).instantAlertDays, 14);
+  assert.throws(() => withDefaults({ confirmMinutes: 61 }), /confirmMinutes/);
+  assert.throws(() => withDefaults({ confirmMinutes: 2.5 }), /confirmMinutes/);
+  assert.throws(() => withDefaults({ confirmMinutes: -1 }), /confirmMinutes/);
+  assert.throws(() => withDefaults({ instantAlertDays: 0 }), /instantAlertDays/);
+  assert.throws(() => withDefaults({ instantAlertDays: 15 }), /instantAlertDays/);
+  assert.throws(() => withDefaults({ weeklyReportDay: 'Someday' }), /weeklyReportDay/);
+  assert.throws(() => withDefaults({ weeklyReportTime: '8am' }), /weeklyReportTime/);
+});
+
+test('weekly report addresses: separators, capitals, repeats and typos', () => {
+  assert.deepEqual(withDefaults({ weeklyReportTo: ' Finance@Example.com; boss@example.com, ' }).weeklyReportTo, ['finance@example.com', 'boss@example.com']);
+  assert.deepEqual(withDefaults({ weeklyReportTo: 'a@example.com b@example.com' }).weeklyReportTo, ['a@example.com', 'b@example.com']);
+  assert.deepEqual(withDefaults({ weeklyReportTo: ['a@example.com', 'A@example.com'] }).weeklyReportTo, ['a@example.com']);
+  assert.deepEqual(withDefaults({ weeklyReportTo: '' }).weeklyReportTo, []);
+  assert.deepEqual(withDefaults({ weeklyReportTo: null }).weeklyReportTo, []);
+  assert.throws(() => withDefaults({ weeklyReportTo: 'finance@example' }), /Weekly report to: Invalid email address: "finance@example"/);
+  // The settings already checked stay valid when checked again (the Apps Script version does).
+  const once = withDefaults({ weeklyReportTo: 'finance@example.com' });
+  assert.deepEqual(withDefaults(once).weeklyReportTo, ['finance@example.com']);
+});
+
+test('one reminder by default, 60 minutes before', () => {
+  assert.deepEqual(withDefaults({}).attendantReminderMinutes, [60]);
+});
+
+test('regular clients: the Type says Monthly or Books when coming', () => {
+  for (const t of ['Books when coming', 'On request', 'call first']) assert.equal(regularKind(t), 'on-request', t);
+  for (const t of ['Monthly', '', null, 'Annual']) assert.equal(regularKind(t), 'monthly', String(t));
+  const [h, m] = cleanRegulars([
+    { client: 'Horizon', facility: '', day: 'Friday', start: '15:00', end: '17:00', type: 'Books when coming' },
+    { client: 'MTN', facility: '', day: 'Tuesday', start: '17:00', end: '19:00' },
+  ]);
+  assert.equal(h.kind, 'on-request', 'read from regular-clients.json too');
+  assert.equal(m.kind, 'monthly');
 });

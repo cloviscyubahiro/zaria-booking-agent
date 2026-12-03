@@ -22,8 +22,9 @@
 //   team+admin  event days (one booking of many hours): the day before, with the
 //               teams to call because the facility is not available
 //   everyone    schedule changes the admin writes on the sheet (car-free day...)
-//   admin       possible double-bookings, open regular slots, renewals,
-//               Umuganda and car-free day heads-up, technical alarms, anything unusual
+//   admin       possible double-bookings, car-free day heads-up, technical
+//               alarms, anything unusual; each morning ONE "Admin notes" email
+//               (held checks, open regular slots, renewals, Umuganda, rows to fix)
 //   nobody      bookings the admin asked to ignore (made by mistake on Ticqet)
 
 import { log, mask } from './logger.js';
@@ -33,16 +34,17 @@ import { bookingFromDoc, diffDay, fingerprint, pairReissues, slotsToRanges } fro
 import {
   nowInZone, dateWindow, ticqetLabel, hhmmToMinutes, weekdayOf, WEEKDAYS,
   isoDate, dayFromIso, dayFromLabel, daysBetween, shortDate, clockLabelMinutes,
-  compactRange, addDays, isLastSaturday, joinNames, formatRange,
+  compactRange, addDays, isLastSaturday, joinNames, formatRange, spacedRange,
 } from './time.js';
-import { planForDate, windowHolding, lapsedRegularHours, buildSessions, isBookedEnough } from './regulars.js';
+import { planForDate, windowHolding, lapsedRegularHours, buildSessions, isBookedEnough, baseRegularsForDate } from './regulars.js';
 import { recipients, adminName, channelName } from './config.js';
 import { sameName } from './facilities.js';
 
 // Admin messages are never blocked by the daily message cap.
 const ADMIN_KINDS = new Set([
-  'regular-slot-check', 'mass-removal', 'open-regular-slots', 'renewal',
-  'technical', 'technical-recovered', 'send-cap', 'admin-overnight', 'umuganda', 'carfree',
+  'regular-slot-check', 'mass-removal', 'admin-notes',
+  'technical', 'technical-recovered', 'send-cap', 'admin-overnight', 'carfree',
+  'weekly-report',
 ]);
 // Booking alerts are the first to pause when the day's messages run low, so
 // reminders, updates and event notices still go out.
@@ -50,15 +52,21 @@ const ALERT_KINDS = new Set(['new-booking', 'bookings-digest', 'cancelled', 'cha
 // A reminder may go out up to 5 min late (e.g. after a restart). When the agent
 // only runs every few minutes, settings.reminderToleranceMinutes widens this.
 const REMINDER_TOLERANCE_MIN = 5;
+// With one reminder, attendants are asked to be ready this long before the start
+// (with two, by the second reminder).
+const READY_GAP_MIN = 15;
 const MORNING_GRACE_MIN = 180; // send the morning update up to 3 h late, never in the evening
 const MORNING_DATA_WAIT_MIN = 15; // wait this long for fresh Ticqet data before the morning update
 const UMUGANDA_NOTICE_DAYS = 3; // the admin hears about sessions during Umuganda up to 3 days before
 const CAR_FREE_NOTICE_DAYS = 3; // ... and during a car-free day
 const FREE_SLOT_DAYS = 7; // the free slots email covers today and the next 6 days
+// The one-time "what changed in the emails" message of this version.
+const WHATS_NEW_KEY = 'whatsnew|2026-12';
 
 const dateOf = (d) => ({ y: d.y, m: d.m, d: d.d, label: d.label });
 const sameDay = (a, b) => a.y === b.y && a.m === b.m && a.d === b.d;
 const sameClient = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+const sameSlots = (a, b) => String([...a].sort((x, y) => x - y)) === String([...b].sort((x, y) => x - y));
 
 // State saved before the agent watched several facilities belongs to the one
 // court it watched then: date-keyed snapshots, "rem|date|hour|min" reminder
@@ -109,7 +117,12 @@ export class Engine {
     this.snapshot = upgradeSnapshot(store.loadSnapshot(), legacyId); // bookings seen: { days: { facilityId: { label: [booking] } } }
     this.reminders = upgradeReminders(store.loadReminders(), legacyId); // reminder keys already sent
     this.deferred = store.loadDeferred(); // alerts held during quiet hours
-    this.jobs = upgradeJobs(store.loadJobMarks(), legacyId); // one-off jobs done + daily counters
+    const jobs = store.loadJobMarks();
+    this.jobs = upgradeJobs(jobs, legacyId); // one-off jobs done + daily counters
+    // A new install starts with these emails: it gets the welcome, not the
+    // "what changed" email. The mark is saved with the first job save.
+    if (!jobs || !Object.keys(jobs).length) this.jobs[WHATS_NEW_KEY] = this.stamp();
+    this.held = store.loadHeld() || {}; // new bookings waiting to be confirmed: id -> { facilityId, label, slots, since, created }
 
     this.pending = new Map(); // "facilityId|label" -> { fp, since }: changes waiting to settle
     this.watchedKey = '';
@@ -203,8 +216,10 @@ export class Engine {
       const f = this.facilities.find((x) => sameName(x.name, c.facility));
       if (!f || this.jobs[this.ignoreKey(c, f)]) continue;
       const d = dayFromIso(c.date);
-      const list = this.bookingsOn(f, { label: ticqetLabel(d.y, d.m, d.d) });
-      if (list === undefined) continue; // not read yet (or not in the watched days)
+      const label = ticqetLabel(d.y, d.m, d.d);
+      const seen = this.bookingsOn(f, { label });
+      if (seen === undefined) continue; // not read yet (or not in the watched days)
+      const list = [...seen, ...this.heldOn(f, label)]; // a mistake still waiting to be confirmed counts too
       const ids = list.filter((b) => b.slots.length && b.slots.every((h) => h >= c.startHour && h < c.endHour)).map((b) => b.id);
       this.jobs[this.ignoreKey(c, f)] = { at: this.stamp(), ids };
       dirty = true;
@@ -319,12 +334,14 @@ export class Engine {
     // Keep the watched dates in step with the calendar (rolls over at midnight)
     // and the watched facilities in step with the settings.
     const key = `${ids.join(',')}|${labels.join('|')}`;
+    let heldDirty = false;
     if (key !== this.watchedKey) {
       this.watchedKey = key;
       this.watchedLabels = labels;
       if (this.source.watch) this.source.watch(labels);
       const keepIds = new Set(ids);
       const keepLabels = new Set(labels);
+      this.recordPlayed(keepLabels); // past days, before they leave the snapshot
       for (const fid of Object.keys(this.snapshot.days)) {
         if (!keepIds.has(fid)) {
           delete this.snapshot.days[fid];
@@ -336,6 +353,12 @@ export class Engine {
         const [fid, label] = k.split('|');
         if (!keepIds.has(fid) || !keepLabels.has(label)) this.pending.delete(k);
       }
+      for (const [id, h] of Object.entries(this.held)) {
+        if (!keepIds.has(h.facilityId) || !keepLabels.has(h.label)) {
+          delete this.held[id];
+          heldDirty = true;
+        }
+      }
       store.saveSnapshot(this.snapshot);
     }
 
@@ -344,6 +367,9 @@ export class Engine {
     this.pinIgnored();
 
     const settleMs = (this.settings.watch.settleSeconds ?? 60) * 1000;
+    // A new booking is announced only once it has been on Ticqet this long
+    // (from Ticqet's creation time if known, else from when it was first seen).
+    const confirmMs = Number(this.settings.confirmMinutes ?? 5) * 60000;
     const nowMs = this.nowMs();
     const events = [];
     let dirty = false;
@@ -372,6 +398,10 @@ export class Engine {
           continue;
         }
 
+        // Held bookings no longer on Ticqet: looked at before the "nothing
+        // changed" short-cut, because the snapshot never had them.
+        if (this.dropVanishedHolds(f, day.label, current, known)) heldDirty = true;
+
         const fpNow = fingerprint(current);
         if (fpNow === fingerprint(known)) {
           this.pending.delete(pkey);
@@ -394,19 +424,39 @@ export class Engine {
           log.info(`[engine] ${f.name}, ${day.label}: record re-issued (${r.before.id} -> ${r.after.id}) with the same hours - not alerted`);
           this.carryIgnore(f, date, r.before.id, r.after.id);
         }
-        for (const b of added) events.push({ type: 'added', booking: tag(b) });
+        // New bookings younger than the wait are held: not in the snapshot (so
+        // in no message) and not announced. The next run looks at them again.
+        const holding = new Set();
+        for (const b of added) {
+          const prev = this.held[b.id];
+          const since = prev ? prev.since : this.createdMs(b.id) ?? nowMs;
+          if (confirmMs > 0 && nowMs - since < confirmMs) {
+            const created = prev ? prev.created : (this.source.createTimes && this.source.createTimes.get(b.id)) || null;
+            this.held[b.id] = { facilityId: fid, label: day.label, slots: b.slots, since, created };
+            holding.add(b.id);
+            heldDirty = true;
+            continue;
+          }
+          if (prev) {
+            delete this.held[b.id];
+            heldDirty = true;
+          }
+          events.push({ type: 'added', booking: tag(b) });
+        }
         for (const b of removed) events.push({ type: 'removed', booking: tag(b) });
         for (const c of diff.changed) events.push({ type: 'changed', before: tag(c.before), after: tag(c.after) });
-        seen[day.label] = current;
+        seen[day.label] = holding.size ? current.filter((b) => !holding.has(b.id)) : current;
         dirty = true;
       }
     }
 
     if (dirty) store.saveSnapshot(this.snapshot);
+    if (heldDirty) store.saveHeld(this.held);
     this.pinIgnored(); // rows for dates read for the first time just now
     if (events.length) await this.dispatch(events);
     await this.maybeWelcome();
     await this.maybeAnnounceFacilities();
+    await this.maybeWhatsNew();
   }
 
   // Decide who hears about a batch of changes, and how.
@@ -417,6 +467,7 @@ export class Engine {
     const removals = [];
     const changes = [];
     const checks = []; // for the admin: bookings in a regular client's slot
+    const regularsNow = []; // a regular team's booking starting within the hour: the attendants hear
 
     for (const ev of events) {
       // A booking the admin asked to ignore: logged, nobody told.
@@ -433,7 +484,9 @@ export class Engine {
       if (ev.type === 'changed') {
         const a = ev.after;
         store.appendBookingLog({ event: 'changed', at: this.stamp(), facility: a.facility, facilityId: a.facilityId, date: a.date.label, id: a.id, from: ev.before.slots, to: a.slots });
-        if (!this.isPast(a, n)) changes.push(ev);
+        if (this.isPast(a, n)) continue;
+        if (this.rewriteUntold(a)) continue; // nobody was told yet: its waiting line shows the new hours
+        changes.push(ev);
         continue;
       }
       const b = ev.booking;
@@ -448,6 +501,7 @@ export class Engine {
         continue;
       }
       if (ev.type === 'removed') {
+        if (this.dropUntold(b)) continue; // nobody was told it was booked: nobody is told it is gone
         removals.push({ booking: b, regular: regular || (offWin ? offWin.client : null) });
       } else if (isEvent) {
         eventAdds.push(b);
@@ -459,8 +513,18 @@ export class Engine {
         // was left open - the admin checks it.
         if (b.slots.length === win.endHour - win.startHour) {
           if (this.jobs[`open|${isoDate(b.date)}|${b.facilityId}|${regular}|${win.startHour}`]) {
-            log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - asking admin to check`);
-            checks.push({ booking: b, client: regular, inside: true });
+            if (this.isSoon(b.date, n)) {
+              log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - asking admin to check`);
+              checks.push({ booking: b, client: regular, inside: true });
+            } else {
+              // A later date: one line in the next Admin notes.
+              log.info(`[engine] ${regular}'s open slot booked on ${b.facility}, ${b.date.label} - in the next Admin notes`);
+              this.deferred.push({
+                audience: 'admin', kind: 'block-check', wait: 'morning', at: this.stamp(),
+                block: { facility: b.facility, date: isoDate(b.date), startHour: win.startHour, endHour: win.endHour, client: regular },
+              });
+              store.saveDeferred(this.deferred);
+            }
           } else {
             log.info(`[engine] ${regular}'s slot blocked on ${b.facility}, ${b.date.label} - no alert`);
           }
@@ -468,6 +532,9 @@ export class Engine {
           log.info(`[engine] booking inside ${regular}'s usual slot on ${b.facility}, ${b.date.label} - asking admin to check`);
           checks.push({ booking: b, client: regular, inside: true });
         }
+        // No team alert either way. Booked so late that its reminder time has
+        // passed with no reminder sent: the attendants hear now, by name.
+        if (this.isLastMinute(b, n) && !this.reminderSent(b, n)) regularsNow.push({ booking: b, client: regular });
       } else {
         if (offWin) {
           // Booked in hours a regular gave up that date (schedule change): a
@@ -482,18 +549,27 @@ export class Engine {
     }
 
     const max = this.settings.maxAlertsAtOnce ?? 5;
+    const newRef = (b) => ({ line: fmt.overnightLine('new', b), id: b.id, type: 'new' });
 
-    // New bookings: one message each, or one summary if many arrive together.
-    if (teamAdds.length > max) {
-      log.warn(`[engine] ${teamAdds.length} new bookings at once - sending one summary`);
-      await this.teamAlert('bookings-digest', fmt.bookingsDigest(teamAdds), teamAdds.map((b) => fmt.overnightLine('new', b)));
-      for (const b of teamAdds) if (this.isLastMinute(b, n)) await this.lastMinuteToAttendants(b, n);
+    // New bookings for today and tomorrow: one message each, or one summary if
+    // many arrive together. Later dates: a line in the next morning update.
+    const soonAdds = teamAdds.filter((b) => this.isSoon(b.date, n));
+    const laterAdds = teamAdds.filter((b) => !this.isSoon(b.date, n));
+    if (soonAdds.length > max) {
+      log.warn(`[engine] ${soonAdds.length} new bookings at once - sending one summary`);
+      await this.teamAlert('bookings-digest', fmt.bookingsDigest(soonAdds), soonAdds.map(newRef));
+      for (const b of soonAdds) if (this.isLastMinute(b, n)) await this.lastMinuteToAttendants(b, n);
     } else {
-      for (const b of teamAdds) await this.announceNew(b, n);
+      for (const b of soonAdds) await this.announceNew(b, n);
     }
+    if (laterAdds.length) this.waitForMorning('new-booking', laterAdds.map(newRef));
+    for (const { booking, client } of regularsNow) await this.lastMinuteToAttendants(booking, n, client);
 
     // Events: the team and the admin, with the teams to call.
-    for (const b of eventAdds) await this.announceEvent(b, n);
+    for (const b of eventAdds) {
+      if (this.isSoon(b.date, n)) await this.announceEvent(b, n);
+      else this.waitForMorning('event-booked', [{ line: fmt.overnightLine('event', b), id: b.id, type: 'event' }]);
+    }
 
     // Cancellations: many vanishing at once is far more likely a Ticqet glitch
     // or data change than real cancellations - tell the admin, not the team.
@@ -502,45 +578,60 @@ export class Engine {
       await this.adminAlert('mass-removal', fmt.massRemoval(removals.map((r) => r.booking)));
     } else {
       for (const { booking, regular } of removals) {
-        await this.teamAlert('cancelled', fmt.cancelledBooking(booking, booking.facility, regular), [fmt.overnightLine('cancelled', booking)]);
+        const ref = { line: fmt.overnightLine('cancelled', booking), id: booking.id, type: 'cancelled' };
+        if (this.isSoon(booking.date, n)) await this.teamAlert('cancelled', fmt.cancelledBooking(booking, booking.facility, regular, this.whenWord(booking.date, n)), [ref]);
+        else this.waitForMorning('cancelled', [ref]);
       }
     }
 
     for (const c of changes) {
-      await this.teamAlert('changed', fmt.changedBooking(c.before, c.after, c.after.facility), [fmt.overnightLine('changed', c.before, c.after)]);
+      const ref = { line: fmt.overnightLine('changed', c.before, c.after), id: c.after.id, type: 'changed' };
+      if (this.isSoon(c.after.date, n)) await this.teamAlert('changed', fmt.changedBooking(c.before, c.after, c.after.facility, this.whenWord(c.after.date, n)), [ref]);
+      else this.waitForMorning('changed', [ref]);
     }
 
     if (checks.length) await this.adminAlert('regular-slot-check', fmt.regularSlotCheck(checks));
   }
 
   async announceNew(b, n) {
-    const text = fmt.newBooking(b, b.facility);
-    const line = fmt.overnightLine('new', b);
+    const text = fmt.newBooking(b, b.facility, this.whenWord(b.date, n));
+    const ref = { line: fmt.overnightLine('new', b), id: b.id, type: 'new' };
     if (this.isLastMinute(b, n)) {
       // Attendants get ONE immediate "starting soon" message instead of their
-      // two reminders; the rest of the team gets the normal new-booking alert.
+      // reminders; the rest of the team gets the normal new-booking alert.
       await this.lastMinuteToAttendants(b, n);
       const attendants = new Set(recipients(this.cfg, 'attendants'));
-      await this.teamAlert('new-booking', text, [line], recipients(this.cfg, 'team').filter((p) => !attendants.has(p)));
+      await this.teamAlert('new-booking', text, [ref], recipients(this.cfg, 'team').filter((p) => !attendants.has(p)));
     } else {
-      await this.teamAlert('new-booking', text, [line]);
+      await this.teamAlert('new-booking', text, [ref]);
     }
   }
 
   // A booking long enough to be an event or setup. For today or tomorrow this
   // also counts as the day-before event notice.
   async announceEvent(b, n) {
-    const today = this.today(n);
-    const when = sameDay(b.date, today) ? 'today' : sameDay(b.date, addDays(today, 1)) ? 'tomorrow' : null;
+    const when = this.whenWord(b.date, n);
     const f = this.facilities.find((x) => x.ticqetEventId === b.facilityId);
     const info = f ? this.eventInfo(f, b.date) : null;
     const teams = (info ? info.teams : []).filter((t) => when !== 'today' || t.startHour * 60 > this.minuteOfDay(n));
     const held = this.inQuietHours(n);
-    await this.teamAlert('event-booked', fmt.eventBooked({ booking: b, facility: b.facility, when, teams }), [fmt.overnightLine('event', b)], this.eventRecipients());
+    await this.teamAlert('event-booked', fmt.eventBooked({ booking: b, facility: b.facility, when, teams }), [{ line: fmt.overnightLine('event', b), id: b.id, type: 'event' }], this.eventRecipients());
     if (when && !held) {
       this.jobs[`event|${isoDate(b.date)}|${b.facilityId}`] = this.stamp();
       this.saveJobs();
     }
+  }
+
+  // Close enough to be emailed straight away (instantAlertDays 2 = today and
+  // tomorrow, by the facility's calendar). Later dates wait for the morning update.
+  isSoon(date, n = this.now()) {
+    return daysBetween(this.today(n), date) < (this.settings.instantAlertDays ?? 2);
+  }
+
+  // 'today' / 'tomorrow' for a date, else null (the message gives the date).
+  whenWord(date, n = this.now()) {
+    const d = daysBetween(this.today(n), date);
+    return d === 0 ? 'today' : d === 1 ? 'tomorrow' : null;
   }
 
   // Today, and starting within the first-reminder lead time (or already running).
@@ -552,16 +643,62 @@ export class Engine {
     return first.startHour * 60 - cur < lead && first.endHour * 60 > cur;
   }
 
+  // When Ticqet created a record (ms since 1970), if the source knows it.
+  createdMs(id) {
+    const t = this.source.createTimes && this.source.createTimes.get(id);
+    const ms = t ? Date.parse(t) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  // Held bookings of one facility and date, as { id, slots }.
+  heldOn(f, label) {
+    return Object.entries(this.held)
+      .filter(([, h]) => h.facilityId === f.ticqetEventId && h.label === label)
+      .map(([id, h]) => ({ id, slots: h.slots }));
+  }
+
+  // Held bookings of one facility and date that are no longer on Ticqet.
+  // Re-written by Ticqet (a new record with the same hours): the wait carries
+  // over to the new record. Gone: an unpaid hold that lapsed - logged, nobody
+  // is told. Returns true if the held list changed.
+  dropVanishedHolds(f, label, current, known) {
+    const fid = f.ticqetEventId;
+    const onTicqet = new Set(current.map((b) => b.id));
+    const knownIds = new Set(known.map((b) => b.id));
+    let changed = false;
+    for (const [id, h] of Object.entries(this.held)) {
+      if (h.facilityId !== fid || h.label !== label || onTicqet.has(id)) continue;
+      delete this.held[id];
+      changed = true;
+      const twin = current.find((b) => !knownIds.has(b.id) && !this.held[b.id] && sameSlots(b.slots, h.slots));
+      if (twin) {
+        this.held[twin.id] = { ...h };
+        log.info(`[engine] ${f.name}, ${label}: held record re-issued (${id} -> ${twin.id}) - still waiting to be confirmed`);
+        continue;
+      }
+      store.appendBookingLog({ event: 'gone-unconfirmed', at: this.stamp(), facility: f.name, facilityId: fid, date: label, id, slots: h.slots, created: h.created || null });
+      log.info(`[engine] ${f.name}, ${label}: ${id} was gone before it was confirmed - nobody told`);
+    }
+    return changed;
+  }
+
   // A booking for today whose hours have entirely passed.
   isPast(b, n) {
     if (!sameDay(b.date, this.today(n)) || !b.ranges.length) return false;
     return b.ranges[b.ranges.length - 1].endHour * 60 <= this.minuteOfDay(n);
   }
 
-  async lastMinuteToAttendants(b, n) {
+  // Has a reminder already gone out today for the session this booking starts?
+  reminderSent(b, n) {
+    const iso = isoDate(this.today(n));
+    const start = b.ranges[0].startHour;
+    return this.settings.attendantReminderMinutes.some((m) => this.reminders.has(`rem|${iso}|${b.facilityId}|${start}|${m}`));
+  }
+
+  async lastMinuteToAttendants(b, n, client = null) {
     const r = b.ranges[0];
     const minutesToStart = r.startHour * 60 - this.minuteOfDay(n);
-    await this.send('last-minute', fmt.lastMinute({ startHour: r.startHour, endHour: r.endHour, client: null }, b.facility, minutesToStart), recipients(this.cfg, 'attendants'));
+    await this.send('last-minute', fmt.lastMinute({ startHour: r.startHour, endHour: r.endHour, client }, b.facility, minutesToStart), recipients(this.cfg, 'attendants'));
     const iso = isoDate(this.today(n));
     for (const mb of this.settings.attendantReminderMinutes) this.reminders.add(`rem|${iso}|${b.facilityId}|${r.startHour}|${mb}`);
     store.saveReminders(this.reminders);
@@ -571,15 +708,54 @@ export class Engine {
   // 2) Sending
   // ======================================================================
 
-  // Team alerts wait for the morning update during quiet hours.
-  async teamAlert(kind, text, lines, to = recipients(this.cfg, 'team')) {
+  // Team alerts wait for the morning update during quiet hours: one line per
+  // booking (refs = [{ line, id, type }], type new / cancelled / changed / event).
+  async teamAlert(kind, text, refs, to = recipients(this.cfg, 'team')) {
     if (this.inQuietHours()) {
-      this.deferred.push({ audience: 'team', kind, lines, at: this.stamp() });
-      store.saveDeferred(this.deferred);
+      this.keepLines(kind, refs, null);
       log.info(`[engine] quiet hours - ${kind} held for the morning update`);
       return;
     }
     await this.send(kind, text, to);
+  }
+
+  // A booking for a date after tomorrow: a line in the next morning update,
+  // never sent on its own.
+  waitForMorning(kind, refs) {
+    this.keepLines(kind, refs, 'morning');
+    log.info(`[engine] ${kind} for a later date - kept for the next morning update`);
+  }
+
+  keepLines(kind, refs, wait) {
+    for (const r of refs) {
+      this.deferred.push({ audience: 'team', kind, lines: [r.line], id: r.id, type: r.type, at: this.stamp(), ...(wait ? { wait } : {}) });
+    }
+    store.saveDeferred(this.deferred);
+  }
+
+  // The waiting line of a booking nobody has been told about yet (held by
+  // quiet hours or waiting for the morning), if there is one.
+  untold(id) {
+    return this.deferred.find((d) => d.audience === 'team' && d.id === id && (d.type === 'new' || d.type === 'event')) || null;
+  }
+
+  // An untold booking was cancelled: drop its lines, tell nobody.
+  dropUntold(b) {
+    if (!this.untold(b.id)) return false;
+    this.deferred = this.deferred.filter((d) => !(d.audience === 'team' && d.id === b.id && ['new', 'event', 'changed'].includes(d.type)));
+    store.saveDeferred(this.deferred);
+    log.info(`[engine] ${b.facility}, ${b.date.label}: ${b.id} cancelled before anyone was told - nothing sent`);
+    return true;
+  }
+
+  // An untold booking's hours changed: its waiting line shows the new hours.
+  rewriteUntold(after) {
+    const d = this.untold(after.id);
+    if (!d) return false;
+    d.lines = [fmt.overnightLine(d.type, after)];
+    store.saveDeferred(this.deferred);
+    log.info(`[engine] ${after.facility}, ${after.date.label}: ${after.id} changed before anyone was told - its waiting line updated`);
+    return true;
   }
 
   // Admin notes also wait for the morning during quiet hours.
@@ -596,7 +772,7 @@ export class Engine {
   // Send one text to several people. A failure for one person never stops the
   // others. A daily cap protects against runaway costs if something goes wrong;
   // booking alerts stop a little earlier so reminders and updates still go out.
-  async send(kind, text, to) {
+  async send(kind, text, to, extra = {}) {
     if (!to.length) {
       log.warn(`[engine] nobody is set to receive "${kind}" messages`);
       return 0;
@@ -620,7 +796,7 @@ export class Engine {
       }
       this.jobs[countKey] = count + 1;
       try {
-        const res = await this.sender.send({ to: addr, text, kind });
+        const res = await this.sender.send({ to: addr, text, kind, ...extra });
         if (res && res.ok === false) log.warn(`[send] ${kind} to ${mask(addr)} failed${res.error ? `: ${res.error}` : ''}`);
         else ok += 1;
       } catch (err) {
@@ -649,17 +825,19 @@ export class Engine {
     await this.send('send-cap', fmt.alertsPaused(sent, cap), recipients(this.cfg, 'admin'));
   }
 
-  takeDeferred(audience) {
-    const taken = this.deferred.filter((d) => d.audience === audience);
+  takeDeferred(audience, keep = () => true) {
+    const taken = this.deferred.filter((d) => d.audience === audience && keep(d));
     if (taken.length) {
-      this.deferred = this.deferred.filter((d) => d.audience !== audience);
+      this.deferred = this.deferred.filter((d) => !taken.includes(d));
       store.saveDeferred(this.deferred);
     }
     return taken;
   }
 
+  // Admin items held by quiet hours, on their own (the morning update is done
+  // or was missed). Lines waiting for the Admin notes stay.
   async flushAdminDeferred() {
-    const items = this.takeDeferred('admin');
+    const items = this.takeDeferred('admin', (d) => !d.wait);
     if (!items.length) return;
     const text = items.length === 1
       ? items[0].text
@@ -677,6 +855,7 @@ export class Engine {
     await this.tickReminders();
     await this.eventTodayNotices();
     await this.morningJobs();
+    await this.weeklyReportDue();
     await this.eventNotices();
     await this.carFreeHeadsUp();
     await this.announceChanges();
@@ -697,7 +876,7 @@ export class Engine {
     const today = this.today(n);
     const iso = isoDate(today);
     const cur = this.minuteOfDay(n);
-    const readyGap = mins.length > 1 ? mins[mins.length - 1] : 0; // ready by the last reminder
+    const readyGap = mins.length > 1 ? mins[mins.length - 1] : READY_GAP_MIN; // ready by the last reminder
     const tolerance = this.settings.reminderToleranceMinutes ?? REMINDER_TOLERANCE_MIN;
     const due = mins.map(() => new Map()); // per reminder: start hour -> sessions
 
@@ -721,7 +900,9 @@ export class Engine {
     store.saveReminders(this.reminders);
     for (let i = 0; i < mins.length; i++) {
       for (const [startHour, items] of [...due[i]].sort((a, b) => a[0] - b[0])) {
-        await this.send('reminder', fmt.reminder(items, mins[i], i === 0, startHour * 60 - readyGap), recipients(this.cfg, i === 0 ? 'reminder1' : 'reminder2'));
+        // One reminder: everyone ticked for Reminder 1 or Reminder 2 gets it.
+        const group = mins.length === 1 ? 'attendants' : i === 0 ? 'reminder1' : 'reminder2';
+        await this.send('reminder', fmt.reminder(items, mins[i], i === 0, startHour * 60 - readyGap), recipients(this.cfg, group));
       }
     }
   }
@@ -736,7 +917,7 @@ export class Engine {
     const today = this.today(n);
     const iso = isoDate(today);
     const cur = this.minuteOfDay(n);
-    const readyGap = mins.length > 1 ? mins[mins.length - 1] : 0;
+    const readyGap = mins.length > 1 ? mins[mins.length - 1] : READY_GAP_MIN;
     for (const f of this.facilities) {
       const events = (this.liveBookingsOn(f, today) || []).filter((b) => this.isEventBooking(b));
       if (!events.length) continue;
@@ -772,10 +953,103 @@ export class Engine {
     if (weekly) await this.sendWeekly(today, overnight);
     else await this.sendDaily(today, overnight);
     await this.sendFreeSlots(today);
-    await this.flushAdminDeferred();
-    await this.openSlotsDigest(today);
-    await this.renewals(today);
-    await this.umugandaHeadsUp(today);
+    await this.sendAdminNotes(today);
+  }
+
+  // ---------- the weekly report for finance ----------
+
+  isReportDay(d) { return WEEKDAYS[weekdayOf(d.y, d.m, d.d)] === this.settings.weeklyReportDay; }
+
+  // The latest report day on or before `today`, and the week it covers: the 7
+  // days before it.
+  reportWeek(today) {
+    let day = today;
+    while (!this.isReportDay(day)) day = addDays(day, -1);
+    return { day, from: addDays(day, -7), to: addDays(day, -1) };
+  }
+
+  // On the report day, from the report time until 3 hours after: the report,
+  // once (report|<iso>). Never blocked by the daily message cap.
+  async weeklyReportDue() {
+    if (!(this.settings.weeklyReportTo || []).length) return;
+    const n = this.now();
+    const today = this.today(n);
+    if (!this.isReportDay(today) || this.jobs[`report|${isoDate(today)}`]) return;
+    const at = hhmmToMinutes(this.settings.weeklyReportTime);
+    const cur = this.minuteOfDay(n);
+    if (cur < at || cur >= at + MORNING_GRACE_MIN) return;
+    await this.sendWeeklyReport();
+  }
+
+  // The regular teams who played in the report's week, from the Played rows,
+  // to settings.weeklyReportTo (email addresses: Email or Preview only).
+  // `force` (the menu's "Send the weekly report again") sends it again.
+  async sendWeeklyReport({ force = false } = {}) {
+    const to = this.settings.weeklyReportTo || [];
+    if (!to.length) return { sent: 0, to: [] };
+    const { day, from, to: last } = this.reportWeek(this.today());
+    const key = `report|${isoDate(day)}`;
+    if (this.jobs[key] && !force) return { sent: 0, to: [] };
+    this.jobs[key] = true;
+    this.saveJobs();
+    const channel = this.settings.channel;
+    if (channel !== 'email' && channel !== 'preview') {
+      log.warn(`[engine] the weekly report goes by email - not sent on ${channelName(channel)}`);
+      return { sent: 0, to: [] };
+    }
+    const dates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(from, i));
+    const isos = new Set(dates.map(isoDate));
+    const week = store.loadPlayed().filter((r) => isos.has(r.date));
+    const rows = week.filter((r) => r.played === 'Yes');
+    // The teams with a Regular Clients row each day, at the watched facilities.
+    const usual = new Map(dates.map((d) => [isoDate(d), this.facilities.flatMap((f) => baseRegularsForDate(this.cfg.regulars, d, f.name).map((w) => w.client))]));
+    // A day with usual sessions and no Played row at all was never recorded:
+    // it is listed with its teams, who may have played, so none of them is
+    // said to have had no session.
+    const unrecorded = dates.filter((d) => usual.get(isoDate(d)).length && !week.some((r) => r.date === isoDate(d)))
+      .map((d) => ({ ...d, teams: usual.get(isoDate(d)) }));
+    const unsure = unrecorded.flatMap((d) => d.teams);
+    const quiet = [];
+    for (const c of [...usual.values()].flat()) {
+      if ([...quiet, ...unsure].some((q) => sameClient(q, c)) || rows.some((r) => sameClient(r.client, c))) continue;
+      quiet.push(c);
+    }
+    const text = fmt.weeklyReport({ from, to: last, rows, quiet, unrecorded, facilities: this.facilities.map((f) => f.name) });
+    const sent = await this.send('weekly-report', text, to);
+    if (sent) this.jobs.lastReport = this.nowMs();
+    this.saveJobs();
+    return { sent, to };
+  }
+
+  // For the Status tab: when the report last went out and when it is next due.
+  reportStatus() {
+    if (!(this.settings.weeklyReportTo || []).length) return 'Off (no address)';
+    const at = hhmmToMinutes(this.settings.weeklyReportTime);
+    const n = this.now();
+    let next = this.today(n);
+    if (!this.isReportDay(next) || this.jobs[`report|${isoDate(next)}`] || this.minuteOfDay(n) >= at + MORNING_GRACE_MIN) {
+      do next = addDays(next, 1); while (!this.isReportDay(next));
+    }
+    const when = (d, minutes) => `${shortDate(d.y, d.m, d.d)}, ${clockLabelMinutes(minutes)}`;
+    const nextText = `Next: ${when(next, at)}`;
+    if (!this.jobs.lastReport) return `Not sent yet. ${nextText}`;
+    const l = nowInZone(this.settings.timezone, new Date(this.jobs.lastReport));
+    return `Last sent ${when(l, l.hour * 60 + l.minute)}. ${nextText}`;
+  }
+
+  // The admin's one email of the morning: everything held for them, regular
+  // hours open on Ticqet, renewals, Umuganda, Regular Clients rows to fix.
+  async sendAdminNotes(today) {
+    const held = this.takeDeferred('admin');
+    const text = fmt.adminNotes({
+      overnight: held.filter((d) => d.text).map((d) => d.text.split('\n').slice(1).join(' ')),
+      blocks: held.filter((d) => d.block).map((d) => d.block),
+      open: this.openSlotItems(today),
+      renewals: this.renewalItems(today),
+      umuganda: this.umugandaItems(today),
+      rowProblems: this.cfg.regularProblems || [],
+    });
+    if (text) await this.send('admin-notes', text, recipients(this.cfg, 'admin'));
   }
 
   // Lines for the daily update's "Notes:" - notices from the Schedule Changes
@@ -852,21 +1126,23 @@ export class Engine {
     const days = dateWindow(today, FREE_SLOT_DAYS);
     const sections = this.facilities.map((f) => ({
       name: f.name,
-      days: days.map((d) => ({ date: dateOf(d), free: this.freeHoursOn(f, dateOf(d), n), carFree: this.carFreeOn(d, f.name) })),
+      days: days.map((d) => ({ date: dateOf(d), free: this.freeHoursOn(f, dateOf(d), n), carFree: this.carFreeOn(d, f.name), umuganda: this.umugandaOn(d) })),
     }));
     const { open, close } = this.openingHours();
-    await this.send('free-slots', fmt.freeSlots(sections, { open, close, asOf: clockLabelMinutes(this.minuteOfDay(n)) }), to);
+    const { text, html } = fmt.freeSlots(sections, { open, close, asOf: clockLabelMinutes(this.minuteOfDay(n)) });
+    await this.send('free-slots', text, to, { html }); // the timetable, for senders that do HTML
   }
 
   // Alerts held overnight normally ride along with the morning update. If that
-  // update is already done (or was missed), send them on their own.
+  // update is already done (or was missed), send them on their own. Lines for
+  // later dates (wait: 'morning') are never sent on their own.
   async flushDeferredIfDue() {
     if (!this.deferred.length) return;
     const n = this.now();
     if (this.inQuietHours(n)) return;
     const today = this.today(n);
     if (!this.morningDone(today, n)) return; // the morning update will carry them
-    const team = this.takeDeferred('team');
+    const team = this.takeDeferred('team', (d) => !d.wait);
     if (team.length) await this.send('overnight', fmt.overnightUpdates(team.flatMap((d) => d.lines)), recipients(this.cfg, 'team'));
     await this.flushAdminDeferred();
   }
@@ -967,9 +1243,9 @@ export class Engine {
 
   // Regular clients' usual hours that are OPEN on Ticqet in the coming days.
   // Each open slot is reported once.
-  async openSlotsDigest(today) {
+  openSlotItems(today) {
     const ahead = this.settings.openSlotCheckDaysAhead ?? 7;
-    if (ahead <= 0) return;
+    if (ahead <= 0) return [];
     const items = [];
     for (const d of dateWindow(today, ahead)) {
       const date = dateOf(d);
@@ -988,14 +1264,12 @@ export class Engine {
         }
       }
     }
-    if (!items.length) return;
-    this.saveJobs();
-    await this.adminAlert('open-regular-slots', fmt.openRegularSlots(items));
+    if (items.length) this.saveJobs();
+    return items;
   }
 
-  // Remind the admin before regular arrangements' Until dates - all that are
-  // due in one message.
-  async renewals(today) {
+  // Regular arrangements whose Until date is close - each told once.
+  renewalItems(today) {
     const before = this.settings.renewalReminderDaysBefore ?? 3;
     const groups = new Map(); // client + until -> rows
     for (const r of this.regulars) {
@@ -1007,7 +1281,7 @@ export class Engine {
       if (!groups.has(key)) groups.set(key, { client: r.client, until, daysLeft: left, rows: [] });
       groups.get(key).rows.push(r);
     }
-    if (!groups.size) return;
+    if (!groups.size) return [];
     const items = [];
     for (const [key, g] of groups) {
       this.jobs[key] = true;
@@ -1021,12 +1295,12 @@ export class Engine {
       items.push({ client: g.client, until: g.until, daysLeft: g.daysLeft, hours });
     }
     this.saveJobs();
-    await this.adminAlert('renewal', fmt.renewals(items));
+    return items;
   }
 
-  // Umuganda (last Saturday of the month): up to 3 days before, tell the admin
-  // about sessions booked during it, once.
-  async umugandaHeadsUp(today) {
+  // Umuganda (last Saturday of the month): up to 3 days before, the sessions
+  // booked during it, once. null if none.
+  umugandaItems(today) {
     for (let i = 1; i <= UMUGANDA_NOTICE_DAYS; i++) {
       const date = addDays(today, i);
       const u = this.umugandaOn(date);
@@ -1042,8 +1316,9 @@ export class Engine {
       if (!items.length) continue;
       this.jobs[key] = this.stamp();
       this.saveJobs();
-      await this.adminAlert('umuganda', fmt.umugandaHeadsUp(date, u, items));
+      return { date, span: u, items };
     }
+    return null;
   }
 
   // Car-free days (from the Schedule Changes tab): after the morning update, up
@@ -1130,6 +1405,24 @@ export class Engine {
     }), everyone);
   }
 
+  // Once, to everyone: what changed in the emails with this version. Outside
+  // quiet hours, once Ticqet has been read.
+  async maybeWhatsNew() {
+    if (this.jobs[WHATS_NEW_KEY]) return;
+    if (this.inQuietHours()) return;
+    if (!this.dayKnown(this.facilities[0], this.today())) return;
+    const everyone = recipients(this.cfg, 'everyone');
+    if (!everyone.length) return;
+    this.jobs[WHATS_NEW_KEY] = this.stamp();
+    this.saveJobs();
+    await this.send('whats-new', fmt.whatsNew({
+      confirmMinutes: this.settings.confirmMinutes,
+      instantAlertDays: this.settings.instantAlertDays,
+      reminderMinutes: this.settings.attendantReminderMinutes,
+      adminName: adminName(this.cfg),
+    }), everyone);
+  }
+
   // Facilities added to an agent that is already running: tell everyone once,
   // after their bookings are read (and noted quietly, not announced).
   async maybeAnnounceFacilities() {
@@ -1189,12 +1482,93 @@ export class Engine {
     for (const k of [...this.reminders]) if ((k.split('|')[1] || '') < remCut) this.reminders.delete(k);
     const jobCut = cutoff(14);
     for (const k of Object.keys(this.jobs)) {
-      const m = k.match(/^(?:morning|sent|capNotice|alertsPaused|open|late|event|chg|chgid|umuganda|carfree|ign)\|(\d{4}-\d{2}-\d{2})/);
+      const m = k.match(/^(?:morning|sent|capNotice|alertsPaused|open|late|event|chg|chgid|umuganda|carfree|ign|played|report)\|(\d{4}-\d{2}-\d{2})/);
       if (m && m[1] < jobCut) delete this.jobs[k];
     }
     this.jobs.lastPrune = iso;
     store.saveReminders(this.reminders);
     this.saveJobs();
+  }
+
+  // ---------- the Played tab ----------
+
+  // Each past date still in the snapshot is recorded once (job mark
+  // played|<iso>) before it leaves the snapshot: at the first run after
+  // midnight, and the dates missed while the agent was off. Dates never read
+  // are not recorded.
+  recordPlayed(keepLabels) {
+    const todayIso = isoDate(this.today());
+    const dates = new Map(); // iso -> [[facility, date]]
+    for (const f of this.facilities) {
+      for (const label of Object.keys(this.snapshot.days[f.ticqetEventId] || {})) {
+        const date = keepLabels.has(label) ? null : dayFromLabel(label);
+        if (!date) continue;
+        const iso = isoDate(date);
+        if (iso >= todayIso || this.jobs[`played|${iso}`]) continue;
+        if (!dates.has(iso)) dates.set(iso, []);
+        dates.get(iso).push([f, date]);
+      }
+    }
+    if (!dates.size) return;
+    // A row already written (its mark was lost, say the memory could not be
+    // saved after the rows went to the tab) is never written twice.
+    const written = store.loadPlayed();
+    const isWritten = (r) => written.some((w) => w.date === r.date && sameName(w.facility, r.facility) && sameClient(w.client, r.client));
+    for (const iso of [...dates.keys()].sort()) {
+      const rows = dates.get(iso).flatMap(([f, date]) => this.playedRows(f, date)).filter((r) => !isWritten(r));
+      if (rows.length) store.appendPlayed(rows);
+      this.jobs[`played|${iso}`] = true;
+    }
+    this.saveJobs();
+  }
+
+  // One Played row per regular team's usual session at a facility on a date
+  // (both Types), in time order:
+  //   moved by Schedule Changes      -> Yes, the new hours
+  //   booked inside their hours      -> Yes, the hours booked (not events, not ignored)
+  //   otherwise                      -> No, the usual hours: "Event booked" or "Not booked on Ticqet"
+  //   cancelled by Schedule Changes  -> No, the usual hours
+  playedRows(f, date) {
+    const base = { date: isoDate(date), day: WEEKDAYS[weekdayOf(date.y, date.m, date.d)].slice(0, 3), facility: f.name };
+    const list = this.liveBookingsOn(f, date) || [];
+    const why = (what, c) => {
+      const reason = String(c.reason || '').trim().replace(/[.\s]+$/, '');
+      return reason ? `${what}: ${reason}` : what;
+    };
+    const plan = this.plan(f.name, date);
+    const rows = [];
+    for (const w of plan.windows) {
+      const usual = { time: spacedRange(w.startHour, w.endHour), hours: w.endHour - w.startHour };
+      const inside = (h) => h >= w.startHour && h < w.endHour;
+      let row;
+      if (w.change && w.change.kind === 'moved') {
+        row = { ...usual, played: 'Yes', note: why('Moved (Schedule Changes)', w.change) };
+      } else {
+        const booked = [...new Set(list
+          .filter((b) => !this.isEventBooking(b) && b.slots.length && b.slots.every(inside))
+          .flatMap((b) => b.slots))];
+        if (booked.length) {
+          row = {
+            time: slotsToRanges(booked).map((r) => spacedRange(r.startHour, r.endHour)).join(' + '),
+            hours: booked.length,
+            played: 'Yes',
+            note: booked.length < usual.hours ? 'Part of their usual hours' : '',
+          };
+        } else {
+          const event = list.some((b) => this.isEventBooking(b) && b.slots.some(inside));
+          row = { ...usual, played: 'No', note: event ? 'Event booked' : 'Not booked on Ticqet' };
+        }
+      }
+      rows.push([w.startHour, { ...base, client: w.client, ...row }]);
+    }
+    for (const o of plan.off) {
+      if (!o.change || o.change.kind !== 'cancelled') continue;
+      rows.push([o.startHour, {
+        ...base, client: o.client, time: spacedRange(o.startHour, o.endHour), hours: o.endHour - o.startHour,
+        played: 'No', note: why('Cancelled (Schedule Changes)', o.change),
+      }]);
+    }
+    return rows.sort((a, b) => a[0] - b[0]).map(([, r]) => r);
   }
 
   // A one-line status for the log.
