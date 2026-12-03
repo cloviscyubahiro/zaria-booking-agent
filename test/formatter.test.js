@@ -384,7 +384,8 @@ test('weekly report: names sorted ignoring case, times in order, one session, de
     played('vets', COURT, '2026-12-08', { time: '10 AM-12 PM', hours: 1.5 }),
     played('Habesha', PITCH_B, '2026-12-12', { time: '5-6 PM', hours: 1 }),
   ];
-  assert.equal(fmt.weeklyReport({ ...WEEK, rows, quiet: ['Oxygen 250', 'APR'], unrecorded: [] }), [
+  const unrecorded = [{ y: 2026, m: 12, d: 13, teams: ['MTN', 'BSC', 'mtn'] }];
+  assert.equal(fmt.weeklyReport({ ...WEEK, rows, quiet: ['Oxygen 250', 'APR'], unrecorded }), [
     'ZARIA COURT: Regular teams who played: Mon 7 - Sun 13 Dec',
     'Habesha: 1 session, 1 hr',
     '5-a-side Pitch B  Sat 12  5-6 PM',
@@ -392,6 +393,7 @@ test('weekly report: names sorted ignoring case, times in order, one session, de
     'Multi-Purpose Court  Tue 8  10 AM-12 PM',
     'Multi-Purpose Court  Wed 9  9-11 PM',
     'No sessions booked this week: APR, Oxygen 250',
+    'Not recorded: Sun 13 (BSC, MTN)',
     'Total: 2 teams, 3 sessions, 4.5 hrs',
     'From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.',
   ].join('\n'));

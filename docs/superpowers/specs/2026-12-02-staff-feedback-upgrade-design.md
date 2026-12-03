@@ -243,11 +243,11 @@ The new timetable (24-hour times):
   Multi-Purpose Court  Mon 7, Wed 9, Fri 11  7-9 PM
   ...
   No sessions booked this week: Horizon
-  Not recorded: <dates in the week with no Played rows at all, if any>
+  Not recorded: <dates in the week with usual sessions and no Played rows at all, each with its teams, if any>
   Total: 12 teams, 25 sessions, 47 hrs
   From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.
   ```
-  Teams are sorted by name. Each team's lines are grouped by facility and time, with the dates joined. A session is one Played row (one team, one facility, one date). "No sessions booked this week" lists teams with a Regular Clients row active that week and no Yes row. "Not recorded" also covers the first, partial week after the update. Past days are not back-filled from Ticqet. (A full week of the new timetable is 13 teams, 26 sessions, 49 hrs.)
+  Teams are sorted by name. Each team's lines are grouped by facility and time, with the dates joined. A session is one Played row (one team, one facility, one date). "No sessions booked this week" lists teams with a Regular Clients row active that week and no Yes row, except teams with a usual session on a date that was not recorded (they may have played; they are named on the "Not recorded" line instead, e.g. `Not recorded: Mon 30 (KESA, RwandAir)`). "Not recorded" also covers the first, partial week after the update. (Updated after the final review.) Past days are not back-filled from Ticqet. (A full week of the new timetable is 13 teams, 26 sessions, 49 hrs.)
 - Menu item **Zaria Agent > Send the weekly report again**: sends the latest complete week now, to the configured addresses, ignoring the job mark.
 - Status tab row `Weekly report`: `Last sent Mon 7 Dec, 8:00 AM` / `Next: Mon 14 Dec, 8:00 AM` / `Off (no address)`.
 - Node version: the report is built the same way, but only Preview can deliver it (WhatsApp/SMS cannot reach an email address); otherwise a warning is logged.

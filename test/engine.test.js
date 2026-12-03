@@ -1490,11 +1490,21 @@ test('weekly report: Monday 08:00, the week before, Yes rows only', async () => 
   assert.equal(s.engine.reportStatus(), 'Last sent Mon 12 Oct, 8:00 AM. Next: Mon 19 Oct, 8:00 AM');
 });
 
-test('weekly report: a day with regular sessions and no Played row is not recorded', async () => {
+test('weekly report: a day with regular sessions and no Played row is not recorded, naming its teams', async () => {
   const s = reportSetup('2026-10-12T08:00:00Z', undefined, WEEK_PLAYED.filter((r) => r.date !== '2026-10-06'));
   await s.engine.minuteTick();
   const [m] = s.phone.kind('weekly-report');
-  assert.match(m.text, /\nNo sessions booked this week: MTN, RwandAir\nNot recorded: Tue 6\nTotal: 0 teams, 0 sessions, 0 hrs\n/);
+  assert.match(m.text, /\nNo sessions booked this week: RwandAir\nNot recorded: Tue 6 \(MTN\)\nTotal: 0 teams, 0 sessions, 0 hrs\n/,
+    'MTN may have played on Tue 6: not said to have no session');
+});
+
+test('weekly report: a team with a usual day not recorded is never said to have no session', async () => { // the first report after the update
+  const lions = (day) => ({ client: 'Lions', facility: 'Multi-Purpose Court', day, start: '19:00', end: '21:00', type: 'Monthly', from: null, until: null });
+  const s = setup({ at: '2026-10-12T08:00:00Z', settings: { weeklyReportTo: FINANCE }, regulars: [...REGULARS, lions('Wednesday'), lions('Friday')] });
+  appendPlayed([...WEEK_PLAYED, { date: '2026-10-07', day: 'Wed', facility: 'Multi-Purpose Court', client: 'Lions', time: '7-9 PM', hours: 2, played: 'No', note: 'Not booked on Ticqet' }]);
+  await s.engine.minuteTick();
+  const [m] = s.phone.kind('weekly-report');
+  assert.match(m.text, /\nNo sessions booked this week: RwandAir\nNot recorded: Fri 9 \(Lions\)\nTotal: 1 team, 1 session, 2 hrs\n/);
 });
 
 test('weekly report: never blocked by the daily message cap', async () => {
@@ -1536,4 +1546,20 @@ test('weekly report: 08:00 in Kigali is 06:00 UTC', async () => { // Review Focu
   const sent = s.phone.kind('weekly-report');
   assert.equal(sent.length, 1);
   assert.equal(sent[0].text, WEEK_REPORT, 'covering Mon 5 - Sun 11 Oct');
+});
+
+test('Played: a day already written is not written again when the agent lost its memory', async () => {
+  const memory = await import('../src/store.js');
+  const s = setup();
+  s.ticqet.set(TUE6, [{ id: 'mtn', seats: ['17', '18'] }]);
+  await s.engine.tick();
+  const before = { snapshot: memory.loadSnapshot(), jobs: memory.loadJobMarks() }; // as saved before midnight
+  s.clock.set('2026-10-07T00:05:00Z');
+  await s.engine.tick();
+  assert.equal(loadPlayed().length, 1);
+  memory.saveSnapshot(before.snapshot); // what was saved after midnight is lost (say, a crash)
+  memory.saveJobMarks(before.jobs);
+  s.clock.set('2026-10-07T00:10:00Z');
+  await s.make().tick();
+  assert.equal(loadPlayed().length, 1, 'written once');
 });

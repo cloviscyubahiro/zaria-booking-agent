@@ -1010,3 +1010,22 @@ test('the weekly report button says where the report is, or what is missing', as
   assert.match(g.ss.toasts.at(-1), /^Channel is Preview: the weekly report is on the Preview tab, not sent\.$/);
   assert.ok(g.sheet('Preview').rows().some((r) => r[1] === 'weekly-report' && r[2] === 'finance@example.com'));
 });
+
+test('a Played day is written once, even when the agent could not save its memory that run', async () => {
+  const g = makeGoogle('2026-10-08T21:55:00Z'); // Thu 8 Oct, 23:55 in Kigali
+  vm.runInContext(code, g.context);
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']);
+  await g.run('setup');
+  const ps = g.context.PropertiesService;
+  const real = ps.getScriptProperties;
+  ps.getScriptProperties = () => ({ ...real(), setProperties: () => { throw new Error('Service invoked too many times: properties'); } });
+  g.at('2026-10-08T22:05:00Z'); // Fri 9 Oct, 00:05 in Kigali: Thu 8 Oct is written to the tab, the memory is not saved
+  await g.run('runAgent');
+  ps.getScriptProperties = real;
+  const sh = g.sheet('Played');
+  assert.equal(sh.rows().length, 5, 'written');
+  assert.ok(g.logs.some((l) => /could not save the agent's memory/.test(l)), 'the failed save is logged');
+  g.at('2026-10-08T22:10:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.rows().length, 5, 'not written twice');
+});

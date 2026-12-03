@@ -422,8 +422,9 @@ function startOfTime(t) {
 
 // The Monday report of the regular teams who played, from the Played rows
 // (`rows`: the Yes rows of the week). `quiet`: teams with a usual session that
-// week and no Yes row. `unrecorded`: dates with no Played row. `facilities`:
-// the watched names, in the order the lines go.
+// week and no Yes row. `unrecorded`: dates with no Played row, each with the
+// `teams` who usually play then. `facilities`: the watched names, in the order
+// the lines go.
 export function weeklyReport({ from, to, rows, quiet = [], unrecorded = [], facilities = [] }) {
   const lines = [`${HEAD}: Regular teams who played: ${weekRange(from, to)}`];
   const teams = new Map(); // name in lower case -> { name, rows }
@@ -455,7 +456,11 @@ export function weeklyReport({ from, to, rows, quiet = [], unrecorded = [], faci
     for (const g of sorted) lines.push(`${g.facility}  ${g.dates.map((d) => weekDay(dayFromIso(d))).join(', ')}  ${g.time}`);
   }
   if (quiet.length) lines.push(`No sessions booked this week: ${[...quiet].sort(byName).join(', ')}`);
-  if (unrecorded.length) lines.push(`Not recorded: ${[...unrecorded].sort((a, b) => dateNum(a) - dateNum(b)).map(weekDay).join(', ')}`);
+  const withTeams = (d) => {
+    const teams = (d.teams || []).filter((t, i, all) => all.findIndex((x) => sameText(x, t)) === i).sort(byName);
+    return teams.length ? `${weekDay(d)} (${teams.join(', ')})` : weekDay(d);
+  };
+  if (unrecorded.length) lines.push(`Not recorded: ${[...unrecorded].sort((a, b) => dateNum(a) - dateNum(b)).map(withTeams).join(', ')}`);
   lines.push(`Total: ${teams.size} ${plural(teams.size, 'team', 'teams')}, ${sessions} ${plural(sessions, 'session', 'sessions')}, ${hrsText(round(hours))}`);
   lines.push('From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.');
   return lines.join('\n');

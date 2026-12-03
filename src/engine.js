@@ -1003,12 +1003,17 @@ export class Engine {
     const rows = week.filter((r) => r.played === 'Yes');
     // The teams with a Regular Clients row each day, at the watched facilities.
     const usual = new Map(dates.map((d) => [isoDate(d), this.facilities.flatMap((f) => baseRegularsForDate(this.cfg.regulars, d, f.name).map((w) => w.client))]));
+    // A day with usual sessions and no Played row at all was never recorded:
+    // it is listed with its teams, who may have played, so none of them is
+    // said to have had no session.
+    const unrecorded = dates.filter((d) => usual.get(isoDate(d)).length && !week.some((r) => r.date === isoDate(d)))
+      .map((d) => ({ ...d, teams: usual.get(isoDate(d)) }));
+    const unsure = unrecorded.flatMap((d) => d.teams);
     const quiet = [];
     for (const c of [...usual.values()].flat()) {
-      if (!quiet.some((q) => sameClient(q, c)) && !rows.some((r) => sameClient(r.client, c))) quiet.push(c);
+      if ([...quiet, ...unsure].some((q) => sameClient(q, c)) || rows.some((r) => sameClient(r.client, c))) continue;
+      quiet.push(c);
     }
-    // A day with usual sessions and no Played row at all was never recorded.
-    const unrecorded = dates.filter((d) => usual.get(isoDate(d)).length && !week.some((r) => r.date === isoDate(d)));
     const text = fmt.weeklyReport({ from, to: last, rows, quiet, unrecorded, facilities: this.facilities.map((f) => f.name) });
     const sent = await this.send('weekly-report', text, to);
     if (sent) this.jobs.lastReport = this.nowMs();
@@ -1505,8 +1510,12 @@ export class Engine {
       }
     }
     if (!dates.size) return;
+    // A row already written (its mark was lost, say the memory could not be
+    // saved after the rows went to the tab) is never written twice.
+    const written = store.loadPlayed();
+    const isWritten = (r) => written.some((w) => w.date === r.date && sameName(w.facility, r.facility) && sameClient(w.client, r.client));
     for (const iso of [...dates.keys()].sort()) {
-      const rows = dates.get(iso).flatMap(([f, date]) => this.playedRows(f, date));
+      const rows = dates.get(iso).flatMap(([f, date]) => this.playedRows(f, date)).filter((r) => !isWritten(r));
       if (rows.length) store.appendPlayed(rows);
       this.jobs[`played|${iso}`] = true;
     }

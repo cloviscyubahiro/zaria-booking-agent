@@ -75,7 +75,7 @@ A regular team's booking is never announced, whatever its Type: the team is name
 
 **Played tab:** each night, just after midnight, the agent writes one row per regular team's usual session of the day just ended. Played is *Yes* when their slot was booked on Ticqet, with the hours booked; *No* with the reason otherwise (not booked, an event, cancelled on Schedule Changes). Before the Monday report, change Played to *No* if a team did not come, or to *Yes* if they played without a booking.
 
-**Weekly report:** every Monday at 8:00 the people in *Weekly report to* (Settings) get the regular teams who played the Monday to Sunday before, from the Played tab: per team, the sessions and hours, by facility, with the dates. It also lists the teams with no session that week, and the days with usual sessions that have no Played row ("Not recorded"; the first report after this update has a few). To correct a report, fix the Played tab, then *Zaria Agent > Send the weekly report again*.
+**Weekly report:** every Monday at 8:00 the people in *Weekly report to* (Settings) get the regular teams who played the Monday to Sunday before, from the Played tab: per team, the sessions and hours, by facility, with the dates. It also lists the teams with no session that week, and the days with usual sessions that have no Played row ("Not recorded", with the teams who usually play then: they may have played, so they are not listed as having no session). The first report after this update has a few such days, from before the update: type their rows on the Played tab before Monday 8:00, or fix the tab afterwards and resend. To correct a report, fix the Played tab, then *Zaria Agent > Send the weekly report again*.
 
 ### Schedule changes: car-free day, Umuganda, a team not coming, a booking made by mistake
 
@@ -250,7 +250,7 @@ grep "Monday 05 October 2026" data/bookings-log.jsonl
 | `apps-script/` | The free Google version: `src/` (reading Ticqet over HTTPS, the sheet and its upgrades, Gmail) and `build.mjs`, which bundles it with `src/` into one `Code.gs` |
 | `tools/` | `npm run config` (workbook to config) and `npm run send-test` |
 | `config/` | `*.example.*` files are committed; your real workbook and JSON files (including `schedule-changes.json`) stay on the server only |
-| `test/` | 208 offline tests, including the Google version run against fake Google services and the upgrade of an existing sheet: `npm test` |
+| `test/` | 211 offline tests, including the Google version run against fake Google services and the upgrade of an existing sheet: `npm test` |
 
 ## Troubleshooting
 
