@@ -1447,3 +1447,93 @@ test('Played: days missed while the agent was off are caught up; dates never rea
     { date: '2026-10-06', day: 'Tue', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' },
   ]);
 });
+
+// ---------- the weekly report for finance ----------
+const { appendPlayed } = await import('../src/store.js');
+const FINANCE = ['finance@example.com'];
+const WEEK_PLAYED = [ // Mon 5 - Sun 11 Oct, as the Played tab has it, and a day either side
+  { date: '2026-10-04', day: 'Sun', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' },
+  { date: '2026-10-05', day: 'Mon', facility: 'Multi-Purpose Court', client: 'RwandAir', time: '5-7 PM', hours: 2, played: 'No', note: 'Not booked on Ticqet' },
+  { date: '2026-10-06', day: 'Tue', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' },
+  { date: '2026-10-12', day: 'Mon', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' },
+];
+const WEEK_REPORT = [
+  'ZARIA COURT: Regular teams who played: Mon 5 - Sun 11 Oct',
+  'MTN: 1 session, 2 hrs',
+  'Multi-Purpose Court  Tue 6  5-7 PM',
+  'No sessions booked this week: RwandAir',
+  'Total: 1 team, 1 session, 2 hrs',
+  'From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.',
+].join('\n');
+
+function reportSetup(at, settings = { weeklyReportTo: FINANCE }, played = WEEK_PLAYED) {
+  const s = setup({ at, settings });
+  appendPlayed(played);
+  return s;
+}
+
+test('weekly report: Monday 08:00, the week before, Yes rows only', async () => {
+  const s = reportSetup('2026-10-12T07:55:00Z');
+  await s.engine.tick();
+  await s.engine.minuteTick();
+  assert.equal(s.phone.kind('weekly-report').length, 0, 'not before 08:00');
+  assert.equal(s.engine.reportStatus(), 'Not sent yet. Next: Mon 12 Oct, 8:00 AM');
+  s.clock.set('2026-10-12T08:00:00Z');
+  await s.engine.minuteTick();
+  const sent = s.phone.kind('weekly-report');
+  assert.deepEqual(to(sent), FINANCE);
+  assert.equal(sent[0].text, WEEK_REPORT);
+  s.clock.set('2026-10-12T08:05:00Z');
+  await s.engine.minuteTick();
+  await s.make().minuteTick(); // a restart
+  assert.equal(s.phone.kind('weekly-report').length, 1, 'once');
+  assert.equal(s.engine.reportStatus(), 'Last sent Mon 12 Oct, 8:00 AM. Next: Mon 19 Oct, 8:00 AM');
+});
+
+test('weekly report: a day with regular sessions and no Played row is not recorded', async () => {
+  const s = reportSetup('2026-10-12T08:00:00Z', undefined, WEEK_PLAYED.filter((r) => r.date !== '2026-10-06'));
+  await s.engine.minuteTick();
+  const [m] = s.phone.kind('weekly-report');
+  assert.match(m.text, /\nNo sessions booked this week: MTN, RwandAir\nNot recorded: Tue 6\nTotal: 0 teams, 0 sessions, 0 hrs\n/);
+});
+
+test('weekly report: never blocked by the daily message cap', async () => {
+  const s = reportSetup('2026-10-12T08:00:00Z', { weeklyReportTo: FINANCE, maxMessagesPerDay: 10 });
+  s.engine.jobs['sent|2026-10-12'] = 10;
+  await s.engine.minuteTick();
+  assert.equal(s.phone.kind('weekly-report').length, 1);
+});
+
+test('weekly report: the resend ignores the mark', async () => {
+  const s = reportSetup('2026-10-12T08:00:00Z');
+  await s.engine.minuteTick();
+  assert.deepEqual(await s.engine.sendWeeklyReport({ force: true }), { sent: 1, to: FINANCE });
+  const sent = s.phone.kind('weekly-report');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].text, WEEK_REPORT);
+});
+
+test('weekly report: off without an address', async () => {
+  const s = reportSetup('2026-10-12T08:00:00Z', {});
+  await s.engine.minuteTick();
+  assert.equal(s.phone.kind('weekly-report').length, 0);
+  assert.equal(s.engine.reportStatus(), 'Off (no address)');
+  assert.deepEqual(await s.engine.sendWeeklyReport({ force: true }), { sent: 0, to: [] });
+});
+
+test('weekly report: email only, never on WhatsApp or SMS', async () => {
+  const s = reportSetup('2026-10-12T08:00:00Z', { weeklyReportTo: FINANCE, channel: 'whatsapp-cloud' });
+  await s.engine.minuteTick();
+  assert.equal(s.phone.kind('weekly-report').length, 0);
+});
+
+test('weekly report: 08:00 in Kigali is 06:00 UTC', async () => { // Review Focus 3
+  const s = reportSetup('2026-10-12T05:55:00Z', { weeklyReportTo: FINANCE, timezone: 'Africa/Kigali' });
+  await s.engine.minuteTick();
+  assert.equal(s.phone.kind('weekly-report').length, 0, '07:55 in Kigali');
+  s.clock.set('2026-10-12T06:00:00Z');
+  await s.engine.minuteTick();
+  const sent = s.phone.kind('weekly-report');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, WEEK_REPORT, 'covering Mon 5 - Sun 11 Oct');
+});

@@ -218,6 +218,8 @@ test('every message uses plain SMS characters, and alerts fit in one SMS', () =>
     fmt.carFreeHeadsUp(day, { start: 420, end: 600 }, [s]),
     fmt.eventToday({ facility: COURT, date: day, ranges: [{ startHour: 7, endHour: 10 }, { startHour: 12, endHour: 24 }], readyBy: 405 }),
     fmt.scheduleChange({ date: '2026-10-18', kind: 'carfree', reason: 'Car-free day - roads closed near the court', span: { start: 420, end: 600 } }),
+    fmt.weeklyReport({ from: { y: 2026, m: 12, d: 7 }, to: { y: 2026, m: 12, d: 13 }, rows: [{ date: '2026-12-08', facility: COURT, client: 'MTN', time: '7-9 PM', hours: 2, played: 'Yes' }],
+      quiet: ['Horizon'], unrecorded: [{ y: 2026, m: 12, d: 12 }], facilities: [COURT] }),
   ];
   for (const m of all) assert.deepEqual(nonGsmChars(m), [], m);
   for (const m of all.slice(0, 7)) assert.equal(smsSegments(m), 1, `one SMS: ${m}`);
@@ -343,4 +345,54 @@ test('regularStatus: each overlap adds a note', () => {
     'OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report. Note: overlaps BSC (Thursday 19:00-21:00).');
   assert.equal(fmt.regularStatus({ ...RROW, overlaps }, TODAY),
     'OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report. Note: overlaps BSC (Thursday 19:00-21:00). Note: overlaps Vets (Thursday 21:00-23:00).');
+});
+
+// ---------- the weekly report for finance ----------
+const WEEK = { from: { y: 2026, m: 12, d: 7 }, to: { y: 2026, m: 12, d: 13 }, facilities: [COURT, PITCH_A, PITCH_B] };
+const played = (client, facility, date, extra = {}) => ({ date, day: '', facility, client, time: '7-9 PM', hours: 2, played: 'Yes', note: '', ...extra });
+// Out of order on purpose: teams, facilities and dates are sorted by the report.
+const WEEK_ROWS = [
+  played('Oxygen 250', COURT, '2026-12-11'), played('MTN', PITCH_A, '2026-12-10'), played('MTN', COURT, '2026-12-10'),
+  played('Oxygen 250', COURT, '2026-12-07'), played('MTN', PITCH_A, '2026-12-08'), played('MTN', COURT, '2026-12-08'),
+  played('Oxygen 250', COURT, '2026-12-09'),
+];
+
+test('weekly report: the regular teams who played, with the teams who did not and the days not recorded', () => {
+  const m = fmt.weeklyReport({ ...WEEK, rows: WEEK_ROWS, quiet: ['Horizon'], unrecorded: [{ y: 2026, m: 12, d: 12 }, { y: 2026, m: 12, d: 13 }] });
+  assert.equal(m, [
+    'ZARIA COURT: Regular teams who played: Mon 7 - Sun 13 Dec',
+    'MTN: 4 sessions, 8 hrs',
+    'Multi-Purpose Court  Tue 8, Thu 10  7-9 PM',
+    '5-a-side Pitch A  Tue 8, Thu 10  7-9 PM',
+    'Oxygen 250: 3 sessions, 6 hrs',
+    'Multi-Purpose Court  Mon 7, Wed 9, Fri 11  7-9 PM',
+    'No sessions booked this week: Horizon',
+    'Not recorded: Sat 12, Sun 13',
+    'Total: 2 teams, 7 sessions, 14 hrs',
+    'From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.',
+  ].join('\n'));
+  const plain = fmt.weeklyReport({ ...WEEK, rows: WEEK_ROWS, quiet: [], unrecorded: [] });
+  assert.doesNotMatch(plain, /No sessions|Not recorded/);
+  const mail = toEmail(m, { kind: 'weekly-report' });
+  assert.equal(mail.subject, 'Regular teams who played: Mon 7 - Sun 13 Dec');
+  assert.match(mail.html, /Multi-Purpose Court &nbsp;Tue 8, Thu 10 &nbsp;7-9 PM/, 'the two spaces survive in the email');
+});
+
+test('weekly report: names sorted ignoring case, times in order, one session, decimal hours', () => {
+  const rows = [
+    played('vets', COURT, '2026-12-09', { time: '9-11 PM' }),
+    played('vets', COURT, '2026-12-08', { time: '10 AM-12 PM', hours: 1.5 }),
+    played('Habesha', PITCH_B, '2026-12-12', { time: '5-6 PM', hours: 1 }),
+  ];
+  assert.equal(fmt.weeklyReport({ ...WEEK, rows, quiet: ['Oxygen 250', 'APR'], unrecorded: [] }), [
+    'ZARIA COURT: Regular teams who played: Mon 7 - Sun 13 Dec',
+    'Habesha: 1 session, 1 hr',
+    '5-a-side Pitch B  Sat 12  5-6 PM',
+    'vets: 2 sessions, 3.5 hrs',
+    'Multi-Purpose Court  Tue 8  10 AM-12 PM',
+    'Multi-Purpose Court  Wed 9  9-11 PM',
+    'No sessions booked this week: APR, Oxygen 250',
+    'Total: 2 teams, 3 sessions, 4.5 hrs',
+    'From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.',
+  ].join('\n'));
 });

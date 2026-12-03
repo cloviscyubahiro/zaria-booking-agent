@@ -403,6 +403,64 @@ export function freeSlots(sections, { open, close, asOf }) {
   return { text: text.join('\n'), html: html.join('\n') };
 }
 
+// ---------- the weekly report for finance ----------
+
+const sameText = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+const byName = (a, b) => String(a).toLowerCase().localeCompare(String(b).toLowerCase());
+// "Tue 8": the day of a date in the report's week (the heading gives the month).
+const weekDay = (d) => dayText(d).split(' ').slice(0, 2).join(' ');
+
+// Where a Played time ("7-9 PM", "10 AM-12 PM") starts, in minutes, for
+// sorting; a time typed some other way sorts last.
+function startOfTime(t) {
+  const s = String(t);
+  const m = s.match(/^\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
+  if (!m) return Infinity;
+  const mer = (m[3] || (s.match(/AM|PM/i) || ['AM'])[0]).toUpperCase();
+  return ((Number(m[1]) % 12) + (mer === 'PM' ? 12 : 0)) * 60 + Number(m[2] || 0);
+}
+
+// The Monday report of the regular teams who played, from the Played rows
+// (`rows`: the Yes rows of the week). `quiet`: teams with a usual session that
+// week and no Yes row. `unrecorded`: dates with no Played row. `facilities`:
+// the watched names, in the order the lines go.
+export function weeklyReport({ from, to, rows, quiet = [], unrecorded = [], facilities = [] }) {
+  const lines = [`${HEAD}: Regular teams who played: ${weekRange(from, to)}`];
+  const teams = new Map(); // name in lower case -> { name, rows }
+  for (const r of [...rows].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))) {
+    const k = String(r.client).trim().toLowerCase();
+    if (!teams.has(k)) teams.set(k, { name: String(r.client).trim(), rows: [] });
+    teams.get(k).rows.push(r);
+  }
+  const order = (name) => {
+    const i = facilities.findIndex((f) => sameText(f, name));
+    return i < 0 ? facilities.length : i;
+  };
+  const round = (n) => Math.round(n * 100) / 100;
+  let sessions = 0;
+  let hours = 0;
+  for (const t of [...teams.values()].sort((a, b) => byName(a.name, b.name))) {
+    const h = t.rows.reduce((sum, r) => sum + (Number(r.hours) || 0), 0);
+    sessions += t.rows.length;
+    hours += h;
+    lines.push(`${t.name}: ${t.rows.length} ${plural(t.rows.length, 'session', 'sessions')}, ${hrsText(round(h))}`);
+    const groups = new Map(); // facility|time -> { facility, time, dates }
+    for (const r of t.rows) {
+      const k = `${String(r.facility).trim().toLowerCase()}|${r.time}`;
+      if (!groups.has(k)) groups.set(k, { facility: String(r.facility).trim(), time: String(r.time).trim(), dates: [] });
+      groups.get(k).dates.push(r.date);
+    }
+    const sorted = [...groups.values()].sort((a, b) => order(a.facility) - order(b.facility) || byName(a.facility, b.facility)
+      || startOfTime(a.time) - startOfTime(b.time) || byName(a.time, b.time));
+    for (const g of sorted) lines.push(`${g.facility}  ${g.dates.map((d) => weekDay(dayFromIso(d))).join(', ')}  ${g.time}`);
+  }
+  if (quiet.length) lines.push(`No sessions booked this week: ${[...quiet].sort(byName).join(', ')}`);
+  if (unrecorded.length) lines.push(`Not recorded: ${[...unrecorded].sort((a, b) => dateNum(a) - dateNum(b)).map(weekDay).join(', ')}`);
+  lines.push(`Total: ${teams.size} ${plural(teams.size, 'team', 'teams')}, ${sessions} ${plural(sessions, 'session', 'sessions')}, ${hrsText(round(hours))}`);
+  lines.push('From the Played tab. To correct it, change the tab and use Zaria Agent > Send the weekly report again.');
+  return lines.join('\n');
+}
+
 // ---------- the Regular Clients tab ----------
 
 // The Agent status of a Regular Clients row (convertSheets' regularRows):

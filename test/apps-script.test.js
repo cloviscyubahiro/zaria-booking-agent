@@ -254,10 +254,11 @@ function goLive(g, channel = 'Email') {
 
 const to = (msgs) => msgs.map((m) => m.to).sort();
 
-test('Code.gs runs in a plain JavaScript context and exposes only the four entry points', () => {
+test('Code.gs runs in a plain JavaScript context and exposes only the five entry points', () => {
   const g = makeGoogle('2026-10-07T08:00:00Z');
   vm.runInContext(code, g.context);
-  for (const fn of ['setup', 'runAgent', 'sendTestEmail', 'onOpen']) assert.equal(typeof g.context[fn], 'function', fn);
+  for (const fn of ['setup', 'runAgent', 'sendTestEmail', 'onOpen', 'sendWeeklyReportNow']) assert.equal(typeof g.context[fn], 'function', fn);
+  assert.match(code, /addItem\(["']Send the weekly report again["'], ["']sendWeeklyReportNow["']\)/, 'in the Zaria Agent menu');
   assert.match(code, /@OnlyCurrentDoc/);
   assert.doesNotMatch(code, /\brequire\(|\bprocess\.|setTimeout|setInterval/, 'no Node-only features');
   assert.doesNotMatch(code, /07\d{8}/, 'no phone numbers in the built file');
@@ -966,4 +967,46 @@ test('the Played tab is added after the Bookings Log and filled at the first run
   g.at('2026-10-08T22:10:00Z');
   await g.run('runAgent');
   assert.equal(sh.rows().length, 5, 'recorded once');
+});
+
+test('the weekly report reads the Played tab as the admin left it', async () => { // Review Focus 2
+  const g = makeGoogle('2026-12-15T08:00:00Z'); // Tue 15 Dec, 10:00 in Kigali: the week is Mon 7 - Sun 13 Dec
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  goLive(g);
+  const settings = g.sheet('Settings');
+  settings.set(settings.find('Weekly report to'), 2, ' Finance@Example.com; ');
+  const sh = g.sheet('Played');
+  [
+    [new Date(Date.UTC(2026, 11, 7, 12)), 'Mon', 'Multi-Purpose Court', 'MTN', '7-9 PM', 2, 'yes', ''],
+    ['08/12/2026', 'Tue', 'Multi-Purpose Court', 'MTN', '7-9 PM', '2', 'YES', ''],
+    ['2026-12-09', 'Wed', 'Multi-Purpose Court', 'Oxygen 250', '7-9 PM', 2, 'No', 'Did not come'],
+    ['soon', 'Thu', 'Multi-Purpose Court', 'MTN', '7-9 PM', 2, 'Yes', 'no readable date: skipped'],
+  ].forEach((row, i) => row.forEach((v, j) => sh.set(5 + i, j + 1, v)));
+  g.sent.length = 0;
+  await g.run('sendWeeklyReportNow');
+  assert.equal(g.sent.length, 1, 'only the report');
+  assert.equal(g.sent[0].to, 'finance@example.com');
+  assert.equal(g.sent[0].subject, 'Regular teams who played: Mon 7 - Sun 13 Dec');
+  assert.match(g.sent[0].body, /\nMTN: 2 sessions, 4 hrs\nMulti-Purpose Court {2}Mon 7, Tue 8 {2}7-9 PM\n/);
+  assert.match(g.sent[0].body, /\nTotal: 1 team, 2 sessions, 4 hrs\n/);
+  assert.match(g.ss.toasts.at(-1), /^Weekly report sent to 1 address\.$/);
+
+  g.at('2026-12-15T08:05:00Z'); // the next check
+  await g.run('runAgent');
+  assert.equal(g.status()['Weekly report'], 'Last sent Tue 15 Dec, 10:00 AM. Next: Mon 21 Dec, 8:00 AM');
+});
+
+test('the weekly report button says where the report is, or what is missing', async () => {
+  const g = makeGoogle('2026-12-15T08:00:00Z');
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  await g.run('sendWeeklyReportNow');
+  assert.match(g.ss.toasts.at(-1), /^No address: fill in "Weekly report to" on the Settings tab\.$/);
+  const settings = g.sheet('Settings');
+  settings.set(settings.find('Weekly report to'), 2, 'finance@example.com');
+  await g.run('sendWeeklyReportNow');
+  assert.equal(g.sent.length, 0, 'Preview: nothing sent');
+  assert.match(g.ss.toasts.at(-1), /^Channel is Preview: the weekly report is on the Preview tab, not sent\.$/);
+  assert.ok(g.sheet('Preview').rows().some((r) => r[1] === 'weekly-report' && r[2] === 'finance@example.com'));
 });

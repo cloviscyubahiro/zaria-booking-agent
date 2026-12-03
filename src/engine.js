@@ -36,7 +36,7 @@ import {
   isoDate, dayFromIso, dayFromLabel, daysBetween, shortDate, clockLabelMinutes,
   compactRange, addDays, isLastSaturday, joinNames, formatRange, spacedRange,
 } from './time.js';
-import { planForDate, windowHolding, lapsedRegularHours, buildSessions, isBookedEnough } from './regulars.js';
+import { planForDate, windowHolding, lapsedRegularHours, buildSessions, isBookedEnough, baseRegularsForDate } from './regulars.js';
 import { recipients, adminName, channelName } from './config.js';
 import { sameName } from './facilities.js';
 
@@ -44,6 +44,7 @@ import { sameName } from './facilities.js';
 const ADMIN_KINDS = new Set([
   'regular-slot-check', 'mass-removal', 'admin-notes',
   'technical', 'technical-recovered', 'send-cap', 'admin-overnight', 'carfree',
+  'weekly-report',
 ]);
 // Booking alerts are the first to pause when the day's messages run low, so
 // reminders, updates and event notices still go out.
@@ -854,6 +855,7 @@ export class Engine {
     await this.tickReminders();
     await this.eventTodayNotices();
     await this.morningJobs();
+    await this.weeklyReportDue();
     await this.eventNotices();
     await this.carFreeHeadsUp();
     await this.announceChanges();
@@ -952,6 +954,82 @@ export class Engine {
     else await this.sendDaily(today, overnight);
     await this.sendFreeSlots(today);
     await this.sendAdminNotes(today);
+  }
+
+  // ---------- the weekly report for finance ----------
+
+  isReportDay(d) { return WEEKDAYS[weekdayOf(d.y, d.m, d.d)] === this.settings.weeklyReportDay; }
+
+  // The latest report day on or before `today`, and the week it covers: the 7
+  // days before it.
+  reportWeek(today) {
+    let day = today;
+    while (!this.isReportDay(day)) day = addDays(day, -1);
+    return { day, from: addDays(day, -7), to: addDays(day, -1) };
+  }
+
+  // On the report day, from the report time until 3 hours after: the report,
+  // once (report|<iso>). Never blocked by the daily message cap.
+  async weeklyReportDue() {
+    if (!(this.settings.weeklyReportTo || []).length) return;
+    const n = this.now();
+    const today = this.today(n);
+    if (!this.isReportDay(today) || this.jobs[`report|${isoDate(today)}`]) return;
+    const at = hhmmToMinutes(this.settings.weeklyReportTime);
+    const cur = this.minuteOfDay(n);
+    if (cur < at || cur >= at + MORNING_GRACE_MIN) return;
+    await this.sendWeeklyReport();
+  }
+
+  // The regular teams who played in the report's week, from the Played rows,
+  // to settings.weeklyReportTo (email addresses: Email or Preview only).
+  // `force` (the menu's "Send the weekly report again") sends it again.
+  async sendWeeklyReport({ force = false } = {}) {
+    const to = this.settings.weeklyReportTo || [];
+    if (!to.length) return { sent: 0, to: [] };
+    const { day, from, to: last } = this.reportWeek(this.today());
+    const key = `report|${isoDate(day)}`;
+    if (this.jobs[key] && !force) return { sent: 0, to: [] };
+    this.jobs[key] = true;
+    this.saveJobs();
+    const channel = this.settings.channel;
+    if (channel !== 'email' && channel !== 'preview') {
+      log.warn(`[engine] the weekly report goes by email - not sent on ${channelName(channel)}`);
+      return { sent: 0, to: [] };
+    }
+    const dates = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(from, i));
+    const isos = new Set(dates.map(isoDate));
+    const week = store.loadPlayed().filter((r) => isos.has(r.date));
+    const rows = week.filter((r) => r.played === 'Yes');
+    // The teams with a Regular Clients row each day, at the watched facilities.
+    const usual = new Map(dates.map((d) => [isoDate(d), this.facilities.flatMap((f) => baseRegularsForDate(this.cfg.regulars, d, f.name).map((w) => w.client))]));
+    const quiet = [];
+    for (const c of [...usual.values()].flat()) {
+      if (!quiet.some((q) => sameClient(q, c)) && !rows.some((r) => sameClient(r.client, c))) quiet.push(c);
+    }
+    // A day with usual sessions and no Played row at all was never recorded.
+    const unrecorded = dates.filter((d) => usual.get(isoDate(d)).length && !week.some((r) => r.date === isoDate(d)));
+    const text = fmt.weeklyReport({ from, to: last, rows, quiet, unrecorded, facilities: this.facilities.map((f) => f.name) });
+    const sent = await this.send('weekly-report', text, to);
+    if (sent) this.jobs.lastReport = this.nowMs();
+    this.saveJobs();
+    return { sent, to };
+  }
+
+  // For the Status tab: when the report last went out and when it is next due.
+  reportStatus() {
+    if (!(this.settings.weeklyReportTo || []).length) return 'Off (no address)';
+    const at = hhmmToMinutes(this.settings.weeklyReportTime);
+    const n = this.now();
+    let next = this.today(n);
+    if (!this.isReportDay(next) || this.jobs[`report|${isoDate(next)}`] || this.minuteOfDay(n) >= at + MORNING_GRACE_MIN) {
+      do next = addDays(next, 1); while (!this.isReportDay(next));
+    }
+    const when = (d, minutes) => `${shortDate(d.y, d.m, d.d)}, ${clockLabelMinutes(minutes)}`;
+    const nextText = `Next: ${when(next, at)}`;
+    if (!this.jobs.lastReport) return `Not sent yet. ${nextText}`;
+    const l = nowInZone(this.settings.timezone, new Date(this.jobs.lastReport));
+    return `Last sent ${when(l, l.hour * 60 + l.minute)}. ${nextText}`;
   }
 
   // The admin's one email of the morning: everything held for them, regular

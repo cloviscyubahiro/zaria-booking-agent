@@ -9,7 +9,7 @@ import { HEAD } from './formatter.js';
 const LIST_KINDS = new Set([
   'daily', 'weekly', 'overnight', 'bookings-digest', 'admin-overnight', 'admin-notes',
   'regular-slot-check', 'welcome', 'test', 'config-error', 'carfree', 'facilities-added',
-  'whats-new',
+  'whats-new', 'weekly-report',
 ]);
 
 const NAVY = '#093254'; // Zaria Court navy, as on the setup workbook headers
@@ -29,7 +29,8 @@ export function toEmail(text, { kind = '', courtName = '', footer = 'Automatic m
   const textBody = [title, ...lines, '', '--', footer].join('\n');
   const para = (l) => {
     const bold = /:$/.test(l) ? 'font-weight:bold;margin-top:12px;' : '';
-    return `<p style="margin:0 0 4px;${bold}">${esc(l)}</p>`;
+    // Two spaces keep their width (the weekly report's columns).
+    return `<p style="margin:0 0 4px;${bold}">${esc(l).replace(/ {2}/g, ' &nbsp;')}</p>`;
   };
   const html = [
     `<div style="font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.5;color:#1d2433;max-width:560px">`,

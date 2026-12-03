@@ -39,6 +39,9 @@ function sendTestEmail() { return ZariaAgent.sendTestEmail(); }
 
 /** Adds the "Zaria Agent" menu when the sheet is opened. */
 function onOpen(e) { return ZariaAgent.onOpen(e); }
+
+/** Sends the weekly report again (after a correction on the Played tab). */
+function sendWeeklyReportNow() { return ZariaAgent.sendWeeklyReportNow(); }
 `;
 
 // Regular clients, contacts (names, roles, emails, ticks) and schedule changes

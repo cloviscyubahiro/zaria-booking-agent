@@ -115,7 +115,7 @@ async function reportConfigErrors(cfg, sender, errors, runtime) {
   for (const to of recipients(cfg, 'admin')) await sender.send({ to, text: fmt.configProblem(errors), kind: 'config-error' });
 }
 
-function statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes }) {
+function statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes, report }) {
   const day = cfg ? isoDate(nowInZone(cfg.settings.timezone)) : '';
   const messages = props.get('jobs', {})[`sent|${day}`] || 0;
   let left = '?';
@@ -135,6 +135,7 @@ function statusRows({ cfg, runtime, props, configErrors, warnings, failure, even
     ['Watching', cfg ? `${joinNames(cfg.settings.facilities.map((f) => f.name))} - the next ${cfg.settings.watch.windowDays} days` : '?'],
     ['Messages today', String(messages)],
     ['Emails this Google account can still send today', String(left)],
+    ['Weekly report', report || '?'],
     ['Event days ahead (2 weeks)', events.length ? events.join('\n') : 'None'],
     ['Schedule changes ahead', upcoming.length ? `${upcoming.length} (see the Schedule Changes tab)` : changes ? 'None' : '?'],
     ['Mistakes in the sheet', configErrors.length ? configErrors.join('\n') : 'None'],
@@ -219,7 +220,11 @@ export async function runAgent() {
     try {
       events = engine ? engine.upcomingEvents(14) : [];
     } catch { /* status only */ }
-    safely('update the Status tab', () => sheets.writeStatus(ss, statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes: !!engine })));
+    let report = null;
+    try {
+      report = engine ? engine.reportStatus() : null;
+    } catch { /* status only */ }
+    safely('update the Status tab', () => sheets.writeStatus(ss, statusRows({ cfg, runtime, props, configErrors, warnings, failure, events, changes: !!engine, report })));
     lock.releaseLock();
   }
 }
@@ -263,11 +268,47 @@ export async function sendTestEmail() {
   ss.toast(msg, 'Zaria Agent - test email', 20);
 }
 
+// The menu's "Send the weekly report again": after a correction on the Played
+// tab, the report of the latest week goes out once more.
+export async function sendWeeklyReportNow() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    ss.toast('The agent is busy checking Ticqet. Try again in a minute.', 'Zaria Agent - weekly report', 20);
+    return;
+  }
+  const props = new Props(PropertiesService.getScriptProperties());
+  const previewItems = [];
+  recent.length = 0;
+  store.begin(props);
+  let msg;
+  try {
+    const { cfg } = loadConfig(ss, props);
+    store.setPlayed(sheets.readPlayed(ss, playedSince(cfg)));
+    const sender = makeSender(cfg, previewItems);
+    const engine = new Engine({ cfg, source: { get: () => undefined }, sender });
+    const { sent, to } = await engine.sendWeeklyReport({ force: true });
+    sheets.appendPreview(ss, previewItems);
+    props.flush();
+    if (!to.length) msg = 'No address: fill in "Weekly report to" on the Settings tab.';
+    else if (cfg.settings.channel === 'preview') msg = 'Channel is Preview: the weekly report is on the Preview tab, not sent.';
+    else msg = `Weekly report sent to ${sent} ${sent === 1 ? 'address' : 'addresses'}.`;
+  } catch (err) {
+    log.error(`[report] ${err.stack || err.message}`);
+    msg = `The weekly report could not be sent: ${err.message}`;
+  } finally {
+    lock.releaseLock();
+  }
+  log.info(`[report] ${msg}`);
+  ss.toast(msg, 'Zaria Agent - weekly report', 20);
+}
+
 export function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('Zaria Agent')
     .addItem('Check Ticqet now', 'runAgent')
     .addItem('Send me a test email', 'sendTestEmail')
+    .addItem('Send the weekly report again', 'sendWeeklyReportNow')
     .addSeparator()
     .addItem('Set up / repair', 'setup')
     .addToUi();
