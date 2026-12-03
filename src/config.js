@@ -11,8 +11,9 @@ import { log } from './logger.js';
 import { WEEKDAYS, zoneSupported } from './time.js';
 import { KNOWN_FACILITIES, resolveFacility, sameName } from './facilities.js';
 import { cleanChanges } from './changes.js';
+import { regularKind } from './regulars.js';
 
-export { KNOWN_FACILITIES, resolveFacility };
+export { KNOWN_FACILITIES, resolveFacility, regularKind };
 
 // Every setting has a safe default, so an older settings.json never crashes the agent.
 export const DEFAULT_SETTINGS = {
@@ -233,7 +234,7 @@ export function cleanRegulars(rows, facilities = null) {
       if (f) facility = f.name;
       else log.warn(`[config] ${where}: facility "${facility}" is not one of the watched facilities.`);
     }
-    out.push({ ...r, facility, from: iso(r.from), until: iso(r.until) });
+    out.push({ ...r, facility, kind: regularKind(r.type), from: iso(r.from), until: iso(r.until) });
   }
   return out;
 }

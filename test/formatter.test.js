@@ -311,3 +311,36 @@ test('toEmail puts a given HTML body inside the wrapper', () => {
   assert.equal(e.text, toEmail(text, { kind: 'free-slots' }).text, 'the text part is the day-by-day text, as for any email');
   assert.match(e.text, /^Free slots this week\nWed 2 - Thu 3 Dec, open 8 AM-11 PM\nToday, Wed 2 Dec\n/);
 });
+
+// ---------- Regular Clients: the Agent status column ----------
+const RROW = {
+  row: 5, client: 'Habesha', facility: '5-a-side Pitch B', day: 'Thursday', start: '20:00', end: '22:00',
+  type: 'Monthly', kind: 'monthly', from: null, until: null, overlaps: [],
+};
+const TODAY = { todayIso: '2026-12-03' };
+
+test('regularStatus: what the agent made of each Regular Clients row', () => {
+  assert.equal(fmt.regularStatus(RROW, TODAY), 'OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report.');
+  assert.equal(fmt.regularStatus({ ...RROW, client: 'Horizon', facility: 'Multi-Purpose Court', day: 'Friday', start: '15:00', end: '17:00', type: 'Books when coming', kind: 'on-request' }, TODAY),
+    'OK: books when coming - Fridays 3:00-5:00 PM at Multi-Purpose Court. Named in the reminders when you book them on Ticqet.');
+  assert.equal(fmt.regularStatus({ ...RROW, from: '2027-01-04' }, TODAY), 'Starts Mon 4 Jan 2027.');
+  assert.equal(fmt.regularStatus({ ...RROW, until: '2026-10-31' }, TODAY), 'Ended 31/10/2026, so not used. Clear Until to bring them back.');
+  assert.equal(fmt.regularStatus({ ...RROW, problem: 'End must be after Start.' }, TODAY), 'Problem: End must be after Start. This row is not used until it is fixed.');
+  assert.equal(fmt.regularStatus(RROW, { ...TODAY, inUse: false }),
+    'Not used yet: a mistake on the Settings, Contacts or Facilities tab (see the Status tab) keeps the agent on its last good settings.');
+});
+
+test('regularStatus: the first and last days count; a problem comes first, then "not used yet"', () => {
+  assert.match(fmt.regularStatus({ ...RROW, from: '2026-12-03', until: '2026-12-03' }, TODAY), /^OK: plays/);
+  assert.match(fmt.regularStatus({ ...RROW, problem: 'Day must be a weekday name.', until: '2026-10-31' }, { ...TODAY, inUse: false }), /^Problem: Day must be a weekday name\./);
+  assert.match(fmt.regularStatus({ ...RROW, until: '2026-10-31' }, { ...TODAY, inUse: false }), /^Not used yet: /);
+  assert.match(fmt.regularStatus({ ...RROW, from: '2027-01-04' }, { ...TODAY, inUse: false }), /^Not used yet: /);
+});
+
+test('regularStatus: each overlap adds a note', () => {
+  const overlaps = [{ client: 'BSC', day: 'Thursday', start: '19:00', end: '21:00' }, { client: 'Vets', day: 'Thursday', start: '21:00', end: '23:00' }];
+  assert.equal(fmt.regularStatus({ ...RROW, overlaps: overlaps.slice(0, 1) }, TODAY),
+    'OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report. Note: overlaps BSC (Thursday 19:00-21:00).');
+  assert.equal(fmt.regularStatus({ ...RROW, overlaps }, TODAY),
+    'OK: plays Thursdays 8:00-10:00 PM at 5-a-side Pitch B. Counted in the weekly report. Note: overlaps BSC (Thursday 19:00-21:00). Note: overlaps Vets (Thursday 21:00-23:00).');
+});

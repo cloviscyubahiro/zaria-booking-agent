@@ -30,6 +30,7 @@ class FakeSheet {
   constructor(name) {
     this.name = name;
     this.cells = []; // rows of values
+    this.validations = []; // { row, col, numRows, numCols, rule } per setDataValidation
   }
   getName() { return this.name; }
   getMaxColumns() { return 26; } // a new Google Sheet tab has columns A-Z
@@ -57,6 +58,10 @@ class FakeSheet {
       },
       insertCheckboxes() {
         for (let i = 0; i < numRows; i++) for (let j = 0; j < numCols; j++) if (sheet.get(row + i, col + j) === '') sheet.set(row + i, col + j, false);
+        return this;
+      },
+      setDataValidation(rule) {
+        sheet.validations.push({ row, col, numRows, numCols, rule });
         return this;
       },
     });
@@ -166,7 +171,16 @@ function makeGoogle(startIso) {
     console: { log: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`), error: (m) => logs.push(`ERROR ${m}`) },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
-      newDataValidation: () => chainable({}),
+      // A drop-down list is recorded ({ list, allowInvalid }); other rules are ignored.
+      newDataValidation: () => {
+        const rule = {};
+        const builder = chainable({
+          requireValueInList(values) { rule.list = values; return builder; },
+          setAllowInvalid(v) { rule.allowInvalid = v; return builder; },
+          build() { return rule; },
+        });
+        return builder;
+      },
       getUi: () => chainable({}),
     },
     PropertiesService: {
@@ -829,4 +843,70 @@ test('the free slots email is a timetable: the Preview tab says so, the email ca
   assert.match(mail.htmlBody, />Today</);
   assert.match(mail.body, /^Free slots this week\nThu 8 - Wed 14 Oct, open 8 AM-11 PM\nToday, Thu 8 Oct\n/);
   assert.doesNotMatch(mail.body, /sent as a timetable/);
+});
+
+test('Regular Clients: Agent status column, Type list and note are added once; a row mistake does not freeze the rest', async () => {
+  const g = makeGoogle('2026-10-07T08:00:00Z'); // Wed 7 Oct, 10:00 in Kigali
+  vm.runInContext(code, g.context);
+  // The tab as the last version made it, with a mistake in row 6.
+  const sh = g.ss.insertSheet('Regular Clients');
+  sh.cells = [
+    ['Regular clients (booked directly with Zaria)'],
+    ['Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.'],
+    [],
+    ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'],
+    ['MTN', 'Multi-Purpose Court', 'Thursday', '17:00', '19:00', 'Monthly', '', ''],
+    ['X', 'Multi-Purpose Court', 'Friday', '19:00', '17:00', 'Monthly', '', ''],
+    ['Horizon', 'Multi-Purpose Court', 'Friday', '15:00', '17:00', 'Books when coming', '', ''],
+  ];
+  await g.run('setup');
+  assert.ok(!g.sheet('Preview').rows().some((r) => r[1] === 'config-error'), 'a row mistake is not a "Settings problem"');
+  goLive(g);
+  g.at('2026-10-07T08:05:00Z');
+  await g.run('runAgent');
+
+  assert.deepEqual(sh.rows()[3], ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until', 'Agent status']);
+  assert.equal(sh.get(2, 1), 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.');
+  assert.deepEqual(sh.validations.filter((v) => v.col === 6).map((v) => [v.row, v.numRows, [...v.rule.list], v.rule.allowInvalid]),
+    [[5, 100, ['Monthly', 'Books when coming'], true]], 'the Type list, once; other values still allowed');
+  const upgrades = g.logs.filter((l) => /Regular Clients: (added the Agent status column|Type now offers Monthly or Books when coming|new note at the top)/.test(l));
+  assert.equal(upgrades.length, 3, upgrades.join('\n'));
+  assert.equal(sh.get(5, 9), 'OK: plays Thursdays 5:00-7:00 PM at Multi-Purpose Court. Counted in the weekly report.');
+  assert.equal(sh.get(6, 9), 'Problem: End must be after Start. This row is not used until it is fixed.');
+  assert.equal(sh.get(7, 9), 'OK: books when coming - Fridays 3:00-5:00 PM at Multi-Purpose Court. Named in the reminders when you book them on Ticqet.');
+  assert.equal(sh.get(8, 1), 'LOCAL CHAMPIONS', 'the pitches\' rows from the build');
+  assert.equal(sh.get(8, 9), 'Starts Fri 9 Oct 2026.');
+
+  const status = g.status();
+  assert.equal(status['Mistakes in the sheet'], 'None');
+  assert.match(status['Things to check'], /Regular Clients row 6 \(X\): End must be after Start\. This row is not used until it is fixed\./);
+
+  // The other rows are still used: bookings in their hours send nothing.
+  g.clearSent();
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']);
+  g.ticqet.add('Friday 09 October 2026', 'hz', ['15', '16']);
+  g.at('2026-10-07T08:10:00Z');
+  await g.run('runAgent');
+  assert.deepEqual(g.sent.map((m) => m.subject), []);
+  const logged = Object.fromEntries(g.sheet('Bookings Log').rows().slice(1).map((r) => [r[8], r[6]]));
+  assert.equal(logged.mtn, 'MTN');
+  assert.equal(logged.hz, 'Horizon');
+
+  // The next morning, the Admin notes list the row until it is fixed.
+  g.at('2026-10-08T04:30:00Z'); // Thu 8 Oct, 6:30 in Kigali
+  await g.run('runAgent');
+  const notes = g.sent.find((m) => m.subject === 'Admin notes');
+  assert.equal(notes.to, 'clovis@gmail.com');
+  assert.match(notes.body, /Regular Clients rows to fix:\nRow 6 \(X\): End must be after Start\./);
+  assert.ok(!g.sent.some((m) => m.subject === 'Settings problem'));
+
+  // A mistake on the Contacts tab: the agent keeps its last good settings, so
+  // a row changed since then is not used yet.
+  g.sheet('Contacts').set(6, 3, 'alex@gmail');
+  sh.set(5, 4, '18:00');
+  g.at('2026-10-08T04:35:00Z');
+  await g.run('runAgent');
+  assert.match(sh.get(5, 9), /^Not used yet: a mistake on the Settings, Contacts or Facilities tab \(see the Status tab\)/);
+  assert.match(sh.get(7, 9), /^OK: books when coming/);
+  assert.match(sh.get(6, 9), /^Problem: /);
 });

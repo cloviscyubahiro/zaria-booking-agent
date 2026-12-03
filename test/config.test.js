@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.ZARIA_QUIET = '1';
-const { normalizePhone, normalizeEmail, withDefaults, cleanContacts, cleanRegulars, recipients, normalizeChannel } = await import('../src/config.js');
+const { normalizePhone, normalizeEmail, withDefaults, cleanContacts, cleanRegulars, recipients, normalizeChannel, regularKind } = await import('../src/config.js');
 
 const PITCH_A = { name: '5-a-side Pitch A', ticqetEventId: 'MX9KuPLIoNeBGlskCFba' };
 
@@ -139,4 +139,15 @@ test('weekly report addresses: separators, capitals, repeats and typos', () => {
 
 test('one reminder by default, 60 minutes before', () => {
   assert.deepEqual(withDefaults({}).attendantReminderMinutes, [60]);
+});
+
+test('regular clients: the Type says Monthly or Books when coming', () => {
+  for (const t of ['Books when coming', 'On request', 'call first']) assert.equal(regularKind(t), 'on-request', t);
+  for (const t of ['Monthly', '', null, 'Annual']) assert.equal(regularKind(t), 'monthly', String(t));
+  const [h, m] = cleanRegulars([
+    { client: 'Horizon', facility: '', day: 'Friday', start: '15:00', end: '17:00', type: 'Books when coming' },
+    { client: 'MTN', facility: '', day: 'Tuesday', start: '17:00', end: '19:00' },
+  ]);
+  assert.equal(h.kind, 'on-request', 'read from regular-clients.json too');
+  assert.equal(m.kind, 'monthly');
 });

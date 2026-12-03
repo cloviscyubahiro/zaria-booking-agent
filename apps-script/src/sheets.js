@@ -1,6 +1,7 @@
 // The Google Sheet: the tabs the team edits (Schedule Changes, Contacts,
 // Regular Clients, Settings, Facilities) and the tabs the agent writes (Status,
-// Bookings Log, Preview, and the "Agent status" column of Schedule Changes).
+// Bookings Log, Preview, and the "Agent status" columns of Schedule Changes
+// and Regular Clients).
 // setupTabs() only creates tabs that are missing, and the upgrade steps only
 // add what an older sheet lacks, so nothing the team typed is overwritten.
 
@@ -146,6 +147,23 @@ export function writeChangeStatuses(ss, statuses) {
   if (changed && out.length) sh.getRange(hi + 2, col + 1, out.length, 1).setValues(out);
 }
 
+// The "Agent status" column of the Regular Clients tab: whether the agent uses
+// each row, and how. `statuses` = Map(sheet row -> text). Only the cells that
+// changed are written.
+export function writeRegularStatuses(ss, statuses) {
+  const sh = ss.getSheetByName(TABS.regulars);
+  if (!sh || !statuses) return;
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'client');
+  if (hi < 0) return;
+  const col = values[hi].map(norm).findIndex((h) => h.startsWith('agent status'));
+  if (col < 0) return;
+  for (let i = hi + 1; i < values.length; i++) {
+    const text = statuses.get(i + 1) || '';
+    if (String(values[i][col] ?? '') !== text) sh.getRange(i + 1, col + 1).setValue(text);
+  }
+}
+
 // ---------- setup ----------
 
 function header(sh, row, labels, widths) {
@@ -162,6 +180,10 @@ function title(sh, text, note) {
 
 const list = (values) => SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(false).build();
 
+// The Type of a regular client: a drop-down that still takes other values.
+const typeList = () => SpreadsheetApp.newDataValidation().requireValueInList(['Monthly', 'Books when coming'], true)
+  .setAllowInvalid(true).setHelpText('Monthly: blocked on Ticqet for the month. Books when coming: booked on Ticqet when they confirm.').build();
+
 // Column titles for the two reminders, e.g. "Reminder 1 (60 min before)". The
 // agent finds the columns by their start ("Reminder 1"), so the rest is a label.
 function reminderLabels(settings) {
@@ -173,6 +195,8 @@ function reminderLabels(settings) {
 const dmy = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '');
 
 const FACILITIES_NOTE = 'Every facility with Watch = Yes is watched. The Ticqet ID is the code at the end of its link on ticqet.rw.';
+const REGULARS_NOTE_V1 = 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.';
+const REGULARS_NOTE = 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.';
 const CHANGES_NOTE_V1 = 'For one-off changes: car-free day, Umuganda, an event, a team not coming. New time like 12:00-14:00, or Cancelled; leave it empty for a note. Tick Email everyone when the row is ready - the agent emails it within 5 minutes and uses it in reminders and the daily update.';
 const CHANGES_NOTE = 'One-off changes. A team moves: Client + New time like 12:00-14:00 (or Cancelled). A note: leave New time empty. Car-free day: the Date + "Car-free day" as the message. A booking made by mistake: Facility + its hours in New time + "Ignore" in the message. Tick Email everyone when a row is ready (Ignore rows are never emailed).';
 
@@ -240,11 +264,13 @@ const BUILDERS = {
   },
 
   [TABS.regulars](sh, defaults) {
-    title(sh, 'Regular clients (booked directly with Zaria)', 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.');
-    header(sh, 4, ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'], [150, 170, 110, 70, 70, 100, 100, 100]);
+    title(sh, 'Regular clients (booked directly with Zaria)', REGULARS_NOTE);
+    header(sh, 4, ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until', 'Agent status'], [150, 170, 110, 70, 70, 100, 100, 100, 420]);
     sh.getRange(5, 4, 100, 2).setNumberFormat('@');
     sh.getRange(5, 7, 100, 2).setNumberFormat('@');
     sh.getRange(5, 3, 100, 1).setDataValidation(list(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']));
+    sh.getRange(5, 6, 100, 1).setDataValidation(typeList());
+    sh.getRange(5, 9, 100, 1).setFontColor(GREY).setWrap(true);
     const rows = defaults.regulars.map((r) => [r.client, r.facility || '', r.day, r.start, r.end, r.type || '', dmy(r.from), dmy(r.until)]);
     if (rows.length) sh.getRange(5, 1, rows.length, 8).setValues(rows);
   },
@@ -453,6 +479,47 @@ export function clearReminder2(ss, props) {
   }
   steps.add('reminder2-cleared');
   props.set('sheetUpgrades', [...steps]);
+  return out;
+}
+
+// Regular Clients tabs made before the Type list and the Agent status column
+// get them, and the newer note at the top (only while row 2 still has the old
+// wording). Every run; nothing to do once everything is there.
+export function upgradeRegularClients(ss, props) {
+  const sh = ss.getSheetByName(TABS.regulars);
+  if (!sh) return [];
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'client');
+  if (hi < 0) return [];
+  const head = values[hi].map(norm);
+  const hasStatus = head.some((h) => h.startsWith('agent status'));
+  const out = [];
+  const steps = new Set(props.get('sheetUpgrades', []));
+  if (!steps.has('regular-type-list')) {
+    // A tab that already has the Agent status column was made by this version,
+    // with the list: only remember that.
+    const cType = head.indexOf('type');
+    if (cType >= 0 && !hasStatus) {
+      sh.getRange(hi + 2, cType + 1, 100, 1).setDataValidation(typeList());
+      out.push('Regular Clients: Type now offers Monthly or Books when coming');
+    }
+    steps.add('regular-type-list');
+    props.set('sheetUpgrades', [...steps]);
+  }
+  if (!hasStatus) {
+    let last = head.length;
+    while (last > 0 && !head[last - 1]) last -= 1;
+    const col = last + 1; // 1-based, right after the last header
+    sh.getRange(hi + 1, col).setValue('Agent status')
+      .setFontWeight('bold').setFontColor('#ffffff').setBackground(NAVY).setWrap(true);
+    sh.getRange(hi + 2, col, 100, 1).setFontColor(GREY).setWrap(true);
+    sh.setColumnWidth(col, 420);
+    out.unshift('Regular Clients: added the Agent status column');
+  }
+  if (String((values[1] || [])[0] ?? '').trim() === REGULARS_NOTE_V1) {
+    sh.getRange(2, 1).setValue(REGULARS_NOTE);
+    out.push('Regular Clients: new note at the top');
+  }
   return out;
 }
 
@@ -670,6 +737,7 @@ export function upgradeSheet(ss, { settings, prefill, props }) {
   step('Bookings Log', () => upgradeBookingsLog(ss, settings.court.name));
   step('Regular Clients', () => prefillRegulars(ss, prefill.regulars || [], props, known));
   step('Regular Clients (timetable changes)', () => applyRegularFixes(ss, prefill.regularFixes || [], props, known));
+  step('Regular Clients (Type, Agent status)', () => upgradeRegularClients(ss, props));
   step('Schedule Changes', () => prefillChanges(ss, prefill.changes || [], props));
   step('drop-down lists', () => {
     const steps = new Set(props.get('sheetUpgrades', []));

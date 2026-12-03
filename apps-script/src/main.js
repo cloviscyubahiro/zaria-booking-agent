@@ -47,18 +47,30 @@ const ready = (c) => {
   return { settings, regulars: cleanRegulars(c.regulars, settings.facilities), contacts: cleanContacts(c.contacts) };
 };
 
-// The config from the sheet - or, if the sheet has mistakes, the last good one,
-// so a typo never stops the alerts. Schedule changes always come from the
+// The config from the sheet - or, if the Settings, Contacts or Facilities tab
+// has mistakes, the last good one (`fallback`), so a typo never stops the
+// alerts. Schedule changes and Regular Clients problems always come from the
 // sheet as it is now (a mistake there only affects its own row).
+// `regularRows`: the Regular Clients rows as typed, for their Agent status.
 function loadConfig(ss, props) {
   const res = convertSheets(sheets.readConfigSheets(ss), BASE_SETTINGS);
+  const fromSheet = { changes: res.changes, regularProblems: res.regularProblems || [] };
   if (!res.errors.length) {
     props.set('lastGoodConfig', { settings: res.settings, regulars: res.regulars, contacts: res.contacts });
-    return { cfg: { ...ready(res), changes: res.changes }, errors: [], warnings: res.warnings };
+    return { cfg: { ...ready(res), ...fromSheet }, errors: [], warnings: res.warnings, regularRows: res.regularRows || [], fallback: false };
   }
   const last = props.get('lastGoodConfig', null);
   if (!last) throw new Error(`The sheet has mistakes and there are no earlier good settings to use: ${res.errors.join(' ')}`);
-  return { cfg: { ...ready(last), changes: res.changes }, errors: res.errors, warnings: res.warnings };
+  return { cfg: { ...ready(last), ...fromSheet }, errors: res.errors, warnings: res.warnings, regularRows: res.regularRows || [], fallback: true };
+}
+
+// The Agent status of each Regular Clients row: Map(sheet row -> text). On the
+// last good settings, a row is in use only if those settings have it as typed.
+function regularStatuses(cfg, rows, fallback) {
+  const todayIso = isoDate(nowInZone(cfg.settings.timezone));
+  const key = (r) => [r.client, r.facility, r.day, r.start, r.end].map((v) => String(v ?? '').trim().toLowerCase()).join('|');
+  const used = new Set(cfg.regulars.map(key));
+  return new Map(rows.map((r) => [r.row, fmt.regularStatus(r, { todayIso, inUse: !fallback || used.has(key(r)) })]));
 }
 
 // The settings to upgrade the sheet with: the last good ones, else the defaults.
@@ -140,6 +152,8 @@ export async function runAgent() {
   let engine = null;
   let configErrors = [];
   let warnings = [];
+  let regularRows = null;
+  let fallback = false;
   let failure = null;
   recent.length = 0;
   store.begin(props);
@@ -151,7 +165,7 @@ export async function runAgent() {
     for (const done of upgrade.done) log.info(`[setup] ${done}`);
     if (upgrade.done.length) props.set('sheetUpdated', { at: Date.now(), done: upgrade.done });
     for (const problem of upgrade.failed) log.error(`[setup] could not update the sheet (${problem}) - the agent carries on`);
-    ({ cfg, errors: configErrors, warnings } = loadConfig(ss, props));
+    ({ cfg, errors: configErrors, warnings, regularRows, fallback } = loadConfig(ss, props));
     const sender = makeSender(cfg, previewItems);
 
     source = new TicqetRest({ settings: cfg.settings, http: UrlFetchApp, state: runtime });
@@ -185,6 +199,7 @@ export async function runAgent() {
     safely('write the Bookings Log', () => sheets.appendBookingLog(ss, store.takeBookingLog(), source ? source.createTimes : new Map(), cfg));
     safely('write the Preview tab', () => sheets.appendPreview(ss, previewItems));
     if (engine) safely('update the Schedule Changes tab', () => sheets.writeChangeStatuses(ss, engine.changeStatus));
+    if (cfg && regularRows) safely('update the Regular Clients tab', () => sheets.writeRegularStatuses(ss, regularStatuses(cfg, regularRows, fallback)));
     props.set('runtime', runtime);
     safely('save the agent\'s memory', () => props.flush());
     let events = [];

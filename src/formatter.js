@@ -10,7 +10,7 @@
 // Several facilities are watched (the Multi-Purpose Court and the 5-a-side
 // pitches), so every booking line starts with the facility's name.
 
-import { shortDate, formatRange, compactRange, spacedRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso } from './time.js';
+import { shortDate, formatRange, compactRange, spacedRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso, hhmmToMinutes } from './time.js';
 import { rangesText } from './bookings.js';
 import { carFreeExtra } from './changes.js';
 
@@ -401,6 +401,31 @@ export function freeSlots(sections, { open, close, asOf }) {
   for (const line of [...notes, asOfLine]) html.push(`<p style="margin:8px 0 0;font-size:13px;color:${GREY}">${escHtml(line)}</p>`);
   html.push('</div>');
   return { text: text.join('\n'), html: html.join('\n') };
+}
+
+// ---------- the Regular Clients tab ----------
+
+// The Agent status of a Regular Clients row (convertSheets' regularRows):
+// whether the agent uses it, and how. `todayIso` = "YYYY-MM-DD"; `inUse`
+// false = the agent is on its last good settings, which do not have this row
+// as typed.
+export function regularStatus(row, { todayIso, inUse = true }) {
+  if (row.problem) return `Problem: ${row.problem} This row is not used until it is fixed.`;
+  let text;
+  if (!inUse) {
+    text = 'Not used yet: a mistake on the Settings, Contacts or Facilities tab (see the Status tab) keeps the agent on its last good settings.';
+  } else if (row.until && row.until < todayIso) {
+    text = `Ended ${row.until.slice(8, 10)}/${row.until.slice(5, 7)}/${row.until.slice(0, 4)}, so not used. Clear Until to bring them back.`;
+  } else if (row.from && row.from > todayIso) {
+    const d = dayFromIso(row.from);
+    text = `Starts ${dayText(d)} ${d.y}.`;
+  } else {
+    const when = `${row.day}s ${minuteSpan(hhmmToMinutes(row.start), hhmmToMinutes(row.end))} at ${row.facility}`;
+    text = row.kind === 'on-request'
+      ? `OK: books when coming - ${when}. Named in the reminders when you book them on Ticqet.`
+      : `OK: plays ${when}. Counted in the weekly report.`;
+  }
+  return text + (row.overlaps || []).map((o) => ` Note: overlaps ${o.client} (${o.day} ${o.start}-${o.end}).`).join('');
 }
 
 // ---------- schedule changes (from the admin, via the sheet) ----------

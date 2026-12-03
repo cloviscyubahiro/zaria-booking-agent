@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { regularsForDate, matchRegular, lapsedRegularHours } from '../src/regulars.js';
+import { regularsForDate, matchRegular, lapsedRegularHours, planForDate } from '../src/regulars.js';
 import { bookingFromDoc } from '../src/bookings.js';
 
 const REGS = [
@@ -68,4 +68,20 @@ test('buildSessions with onlyBooked: a regular with none of its hours on Ticqet 
 test('regularsOverlapping finds partial overlaps', () => {
   const b = bookingFromDoc({ id: 'x', seats: ['18', '19'] }, TUE);
   assert.deepEqual(regularsOverlapping(b, REGS, TUE, 'Multi-Purpose Court').map((r) => r.client), ['MTN']);
+});
+
+test('teams who book when coming are never listed as open', () => {
+  const r = [{ client: 'Horizon', facility: 'Multi-Purpose Court', day: 'Friday', start: '15:00', end: '17:00', kind: 'on-request' }];
+  const FRI = { y: 2026, m: 10, d: 9 };
+  assert.deepEqual(lapsedRegularHours(r, FRI, 'Multi-Purpose Court', new Set()), []);
+  assert.equal(planForDate(r, FRI, 'Multi-Purpose Court').windows[0].kind, 'on-request');
+  // Moved for a day, or an extra session at another facility: still books when coming.
+  const moved = [{ date: '2026-10-09', client: 'Horizon', kind: 'moved', startHour: 18, endHour: 20, reason: 'Event' }];
+  assert.deepEqual(lapsedRegularHours(r, FRI, 'Multi-Purpose Court', new Set(), moved), []);
+  const extra = [{ date: '2026-10-09', facility: '5-a-side Pitch A', client: 'Horizon', kind: 'moved', startHour: 18, endHour: 20, reason: 'Event' }];
+  assert.equal(planForDate(r, FRI, '5-a-side Pitch A', extra).windows[0].kind, 'on-request');
+  assert.deepEqual(lapsedRegularHours(r, FRI, '5-a-side Pitch A', new Set(), extra), []);
+  // A row without a kind is read from its Type; Monthly teams are still listed.
+  assert.equal(planForDate([{ ...r[0], kind: undefined, type: 'Books when coming' }], FRI, 'Multi-Purpose Court').windows[0].kind, 'on-request');
+  assert.equal(lapsedRegularHours([{ ...r[0], kind: undefined, type: 'Monthly' }], FRI, 'Multi-Purpose Court', new Set()).length, 1);
 });
