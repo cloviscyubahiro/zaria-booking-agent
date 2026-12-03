@@ -194,6 +194,15 @@ function reminderLabels(settings) {
 // "2026-10-10" -> "10/10/2026", as dates are typed in Rwanda.
 const dmy = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '');
 
+// A date cell as "YYYY-MM-DD": a Date (in the sheet's time zone), or text
+// typed as 31/10/2026 or 2026-10-31.
+function isoOfCell(v, tz) {
+  if (isDate(v)) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  const s = String(v ?? '').trim();
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? `${m[3]}-${pad(m[2])}-${pad(m[1])}` : s;
+}
+
 const FACILITIES_NOTE = 'Every facility with Watch = Yes is watched. The Ticqet ID is the code at the end of its link on ticqet.rw.';
 const REGULARS_NOTE_V1 = 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.';
 const REGULARS_NOTE = 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.';
@@ -581,8 +590,11 @@ export function prefillRegulars(ss, regulars, props, known = []) {
 //   { id, change: {client, facility, day, start, end}, to: {start, end} }
 //   { id, remove: {client, facility, day, start, end} }
 //   { id, add: {client, facility, day, start, end, type, from, until} }
+//   { id, clearDates: {facilities: [name], from, until} }
 // A change or removal only touches rows that still have exactly those values;
-// an addition is skipped if the client already has a row that day there.
+// an addition is skipped if the client already has a row that day there;
+// clearDates empties, at those facilities, a From equal to `from` and an Until
+// equal to `until` (ISO dates; the cells may hold dates or text).
 // Returns what was done, in words.
 export function applyRegularFixes(ss, fixes, props, known = []) {
   const sh = ss.getSheetByName(TABS.regulars);
@@ -644,6 +656,21 @@ export function applyRegularFixes(ss, fixes, props, known = []) {
       }
       next += 1;
       out.push(`Regular Clients: added ${label(a)} ${a.start}-${a.end}`);
+    } else if (f.clearDates) {
+      const x = f.clearDates;
+      const at = (x.facilities || []).map(fac);
+      let n = 0;
+      for (const { r, row } of rows.filter((y) => !drop.includes(y.row) && at.includes(fac(y.r[c.facility])))) {
+        let cleared = false;
+        for (const [k, iso] of [['from', x.from], ['until', x.until]]) {
+          if (!iso || c[k] < 0 || isoOfCell(r[c[k]], tz) !== iso) continue;
+          sh.getRange(row, c[k] + 1).setValue('');
+          r[c[k]] = '';
+          cleared = true;
+        }
+        if (cleared) n += 1;
+      }
+      if (n) out.push(`Regular Clients: cleared From ${dmy(x.from)} and Until ${dmy(x.until)} on ${n} ${n === 1 ? 'row' : 'rows'} at ${(x.facilities || []).join(', ')}`);
     }
   }
   for (const row of drop.sort((a, b) => b - a)) sh.deleteRows(row, 1); // bottom up, so row numbers stay right
@@ -669,8 +696,7 @@ export function prefillChanges(ss, changes, props) {
   const col = (name) => head.findIndex((h) => h.startsWith(name));
   const c = { date: col('date'), facility: col('facility'), client: col('client'), newTime: col('new time'), reason: col('reason'), email: col('email') };
   if (Object.values(c).some((i) => i < 0)) return out;
-  const isoOf = (v) => (isDate(v) ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(v).trim())
-    ? String(v).trim().replace(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/, (_, d, m, y) => `${y}-${pad(m)}-${pad(d)}`) : String(v ?? '').trim());
+  const isoOf = (v) => isoOfCell(v, tz);
   const keyOf = (x) => ['date', 'facility', 'client', 'newTime', 'reason'].map((k) => nameKey(x[k])).join('|');
   const rows = values.slice(hi + 1);
   const present = new Set(rows.map((r) => keyOf({ date: isoOf(r[c.date]), facility: r[c.facility], client: r[c.client], newTime: r[c.newTime], reason: r[c.reason] })));

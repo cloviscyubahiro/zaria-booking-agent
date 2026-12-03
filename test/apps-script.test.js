@@ -910,3 +910,35 @@ test('Regular Clients: Agent status column, Type list and note are added once; a
   assert.match(sh.get(7, 9), /^OK: books when coming/);
   assert.match(sh.get(6, 9), /^Problem: /);
 });
+
+// The timetable of this update: the October dates at the pitches are emptied.
+const CLEAR = [{ id: 'clear-oct', clearDates: { facilities: ['5-a-side Pitch A', '5-a-side Pitch B'], from: '2026-10-09', until: '2026-10-31' } }];
+const codeWithClear = await buildAppsScript({ defaults: { ...DEFAULTS, regularFixes: CLEAR }, write: false });
+
+test('the clearDates fix empties the old dates at the pitches once', async () => {
+  const g = makeGoogle('2026-12-03T08:00:00Z'); // Thu 3 Dec, 10:00 in Kigali
+  const sh = g.ss.insertSheet('Regular Clients');
+  sh.cells = [
+    ['Regular clients (booked directly with Zaria)'], ['Their hours are never announced as new bookings.'], [],
+    ['Client', 'Facility', 'Day', 'Start', 'End', 'Type', 'From', 'Until'],
+    ['BSC', '5-a-side Pitch A', 'Tuesday', '18:00', '19:00', 'Monthly', '09/10/2026', new Date('2026-10-31T00:00:00+02:00')],
+    ['Lions', '5-a-side Pitch B', 'Wednesday', '19:00', '21:00', 'Monthly', '2026-10-09', '30/11/2026'],
+    ['MTN', 'Multi-Purpose Court', 'Tuesday', '19:00', '21:00', 'Monthly', '', '31/10/2026'],
+  ];
+  vm.runInContext(codeWithClear, g.context);
+  await g.run('setup');
+  const dates = () => sh.rows().slice(4).map((r) => [r[0], r[6], r[7]]);
+  assert.deepEqual(dates(), [
+    ['BSC', '', ''],
+    ['Lions', '', '30/11/2026'],
+    ['MTN', '', '31/10/2026'],
+  ], 'only the pitch cells equal to the fix are emptied');
+  assert.match(g.status()['Last changes the agent made to this sheet'],
+    /Regular Clients: cleared From 09\/10\/2026 and Until 31\/10\/2026 on 2 rows at 5-a-side Pitch A, 5-a-side Pitch B/);
+  assert.equal(sh.get(5, 9), 'OK: plays Tuesdays 6:00-7:00 PM at 5-a-side Pitch A. Counted in the weekly report.', 'the pitch team is back');
+
+  sh.set(5, 8, '31/10/2026'); // typed back on purpose
+  g.at('2026-12-03T08:05:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.get(5, 8), '31/10/2026', 'applied once');
+});
