@@ -34,7 +34,7 @@ import { bookingFromDoc, diffDay, fingerprint, pairReissues, slotsToRanges } fro
 import {
   nowInZone, dateWindow, ticqetLabel, hhmmToMinutes, weekdayOf, WEEKDAYS,
   isoDate, dayFromIso, dayFromLabel, daysBetween, shortDate, clockLabelMinutes,
-  compactRange, addDays, isLastSaturday, joinNames, formatRange,
+  compactRange, addDays, isLastSaturday, joinNames, formatRange, spacedRange,
 } from './time.js';
 import { planForDate, windowHolding, lapsedRegularHours, buildSessions, isBookedEnough } from './regulars.js';
 import { recipients, adminName, channelName } from './config.js';
@@ -340,6 +340,7 @@ export class Engine {
       if (this.source.watch) this.source.watch(labels);
       const keepIds = new Set(ids);
       const keepLabels = new Set(labels);
+      this.recordPlayed(keepLabels); // past days, before they leave the snapshot
       for (const fid of Object.keys(this.snapshot.days)) {
         if (!keepIds.has(fid)) {
           delete this.snapshot.days[fid];
@@ -1398,12 +1399,89 @@ export class Engine {
     for (const k of [...this.reminders]) if ((k.split('|')[1] || '') < remCut) this.reminders.delete(k);
     const jobCut = cutoff(14);
     for (const k of Object.keys(this.jobs)) {
-      const m = k.match(/^(?:morning|sent|capNotice|alertsPaused|open|late|event|chg|chgid|umuganda|carfree|ign)\|(\d{4}-\d{2}-\d{2})/);
+      const m = k.match(/^(?:morning|sent|capNotice|alertsPaused|open|late|event|chg|chgid|umuganda|carfree|ign|played|report)\|(\d{4}-\d{2}-\d{2})/);
       if (m && m[1] < jobCut) delete this.jobs[k];
     }
     this.jobs.lastPrune = iso;
     store.saveReminders(this.reminders);
     this.saveJobs();
+  }
+
+  // ---------- the Played tab ----------
+
+  // Each past date still in the snapshot is recorded once (job mark
+  // played|<iso>) before it leaves the snapshot: at the first run after
+  // midnight, and the dates missed while the agent was off. Dates never read
+  // are not recorded.
+  recordPlayed(keepLabels) {
+    const todayIso = isoDate(this.today());
+    const dates = new Map(); // iso -> [[facility, date]]
+    for (const f of this.facilities) {
+      for (const label of Object.keys(this.snapshot.days[f.ticqetEventId] || {})) {
+        const date = keepLabels.has(label) ? null : dayFromLabel(label);
+        if (!date) continue;
+        const iso = isoDate(date);
+        if (iso >= todayIso || this.jobs[`played|${iso}`]) continue;
+        if (!dates.has(iso)) dates.set(iso, []);
+        dates.get(iso).push([f, date]);
+      }
+    }
+    if (!dates.size) return;
+    for (const iso of [...dates.keys()].sort()) {
+      const rows = dates.get(iso).flatMap(([f, date]) => this.playedRows(f, date));
+      if (rows.length) store.appendPlayed(rows);
+      this.jobs[`played|${iso}`] = true;
+    }
+    this.saveJobs();
+  }
+
+  // One Played row per regular team's usual session at a facility on a date
+  // (both Types), in time order:
+  //   moved by Schedule Changes      -> Yes, the new hours
+  //   booked inside their hours      -> Yes, the hours booked (not events, not ignored)
+  //   otherwise                      -> No, the usual hours: "Event booked" or "Not booked on Ticqet"
+  //   cancelled by Schedule Changes  -> No, the usual hours
+  playedRows(f, date) {
+    const base = { date: isoDate(date), day: WEEKDAYS[weekdayOf(date.y, date.m, date.d)].slice(0, 3), facility: f.name };
+    const list = this.liveBookingsOn(f, date) || [];
+    const why = (what, c) => {
+      const reason = String(c.reason || '').trim().replace(/[.\s]+$/, '');
+      return reason ? `${what}: ${reason}` : what;
+    };
+    const plan = this.plan(f.name, date);
+    const rows = [];
+    for (const w of plan.windows) {
+      const usual = { time: spacedRange(w.startHour, w.endHour), hours: w.endHour - w.startHour };
+      const inside = (h) => h >= w.startHour && h < w.endHour;
+      let row;
+      if (w.change && w.change.kind === 'moved') {
+        row = { ...usual, played: 'Yes', note: why('Moved (Schedule Changes)', w.change) };
+      } else {
+        const booked = [...new Set(list
+          .filter((b) => !this.isEventBooking(b) && b.slots.length && b.slots.every(inside))
+          .flatMap((b) => b.slots))];
+        if (booked.length) {
+          row = {
+            time: slotsToRanges(booked).map((r) => spacedRange(r.startHour, r.endHour)).join(' + '),
+            hours: booked.length,
+            played: 'Yes',
+            note: booked.length < usual.hours ? 'Part of their usual hours' : '',
+          };
+        } else {
+          const event = list.some((b) => this.isEventBooking(b) && b.slots.some(inside));
+          row = { ...usual, played: 'No', note: event ? 'Event booked' : 'Not booked on Ticqet' };
+        }
+      }
+      rows.push([w.startHour, { ...base, client: w.client, ...row }]);
+    }
+    for (const o of plan.off) {
+      if (!o.change || o.change.kind !== 'cancelled') continue;
+      rows.push([o.startHour, {
+        ...base, client: o.client, time: spacedRange(o.startHour, o.endHour), hours: o.endHour - o.startHour,
+        played: 'No', note: why('Cancelled (Schedule Changes)', o.change),
+      }]);
+    }
+    return rows.sort((a, b) => a[0] - b[0]).map(([, r]) => r);
   }
 
   // A one-line status for the log.

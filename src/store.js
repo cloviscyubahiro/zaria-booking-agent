@@ -65,6 +65,21 @@ export function saveJobMarks(marks) {
   writeJson('jobs.json', marks);
 }
 
+// --- Played: one row per regular team's usual session (the weekly report reads it) ---
+export function appendPlayed(rows) {
+  if (!rows.length) return;
+  const dir = dataDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, 'played.jsonl'), rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+}
+export function loadPlayed() {
+  try {
+    return fs.readFileSync(path.join(dataDir(), 'played.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
 // --- append-only booking log (for settling "did they book?" disputes) ---
 export function appendBookingLog(entry) {
   const dir = dataDir();

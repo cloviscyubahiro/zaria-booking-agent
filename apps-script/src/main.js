@@ -64,6 +64,13 @@ function loadConfig(ss, props) {
   return { cfg: { ...ready(last), ...fromSheet }, errors: res.errors, warnings: res.warnings, regularRows: res.regularRows || [], fallback: true };
 }
 
+// The first date of the Played rows the engine is given (the weekly report
+// covers the 7 days before the report day): 14 days ago.
+function playedSince(cfg) {
+  const n = nowInZone(cfg.settings.timezone);
+  return new Date(Date.UTC(n.y, n.m - 1, n.d - 14)).toISOString().slice(0, 10);
+}
+
 // The Agent status of each Regular Clients row: Map(sheet row -> text). On the
 // last good settings, a row is in use only if those settings have it as typed.
 function regularStatuses(cfg, rows, fallback) {
@@ -166,6 +173,11 @@ export async function runAgent() {
     if (upgrade.done.length) props.set('sheetUpdated', { at: Date.now(), done: upgrade.done });
     for (const problem of upgrade.failed) log.error(`[setup] could not update the sheet (${problem}) - the agent carries on`);
     ({ cfg, errors: configErrors, warnings, regularRows, fallback } = loadConfig(ss, props));
+    try {
+      store.setPlayed(sheets.readPlayed(ss, playedSince(cfg)));
+    } catch (e) {
+      log.error(`[run] could not read the Played tab: ${e.message}`);
+    }
     const sender = makeSender(cfg, previewItems);
 
     source = new TicqetRest({ settings: cfg.settings, http: UrlFetchApp, state: runtime });
@@ -197,6 +209,7 @@ export async function runAgent() {
       }
     };
     safely('write the Bookings Log', () => sheets.appendBookingLog(ss, store.takeBookingLog(), source ? source.createTimes : new Map(), cfg));
+    safely('write the Played tab', () => sheets.appendPlayedRows(ss, store.takePlayed()));
     safely('write the Preview tab', () => sheets.appendPreview(ss, previewItems));
     if (engine) safely('update the Schedule Changes tab', () => sheets.writeChangeStatuses(ss, engine.changeStatus));
     if (cfg && regularRows) safely('update the Regular Clients tab', () => sheets.writeRegularStatuses(ss, regularStatuses(cfg, regularRows, fallback)));

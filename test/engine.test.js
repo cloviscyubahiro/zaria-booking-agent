@@ -1367,3 +1367,83 @@ test('a new install gets the welcome, not the what-changed email', async () => {
   await make().tick();
   assert.equal(phone.kind('whats-new').length, 0, 'not after a restart either');
 });
+
+// ---------- the Played tab: one row per regular team's usual session ----------
+const { loadPlayed } = await import('../src/store.js');
+const TUE_TEAMS = [
+  { client: 'MTN', facility: 'Multi-Purpose Court', day: 'Tuesday', start: '17:00', end: '19:00', type: 'Monthly', from: null, until: null },
+  { client: 'BSC', facility: '5-a-side Pitch A', day: 'Tuesday', start: '17:00', end: '19:00', type: 'Monthly', from: null, until: null },
+  { client: 'KESA', facility: '5-a-side Pitch B', day: 'Tuesday', start: '17:00', end: '19:00', type: 'Monthly', from: null, until: null },
+];
+const TUE_ROW = { date: '2026-10-06', day: 'Tue' };
+
+// Read Tue 6 Oct, then run once just after midnight.
+async function playedTuesday(s) {
+  await s.engine.tick();
+  s.clock.set('2026-10-07T00:05:00Z');
+  await s.engine.tick();
+  return loadPlayed();
+}
+
+test('Played: each past day is recorded once, at the first run after midnight', async () => {
+  const { clock, ticqet, engine, make } = setup();
+  ticqet.set(TUE6, [{ id: 'mtn', seats: ['17', '18'] }]);
+  await engine.tick();
+  clock.set('2026-10-06T23:55:00Z');
+  await engine.tick();
+  assert.deepEqual(loadPlayed(), [], 'not before midnight');
+  for (const t of ['2026-10-07T00:05:00Z', '2026-10-07T00:10:00Z']) {
+    clock.set(t);
+    await engine.tick();
+  }
+  assert.deepEqual(loadPlayed(), [{ date: '2026-10-06', day: 'Tue', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' }]);
+  clock.set('2026-10-07T00:15:00Z');
+  await make().tick(); // a restart
+  assert.equal(loadPlayed().length, 1, 'recorded once');
+});
+
+test('Played: part booked, not booked and event booked', async () => {
+  const s = setup({ settings: { facilities: FACILITIES }, regulars: TUE_TEAMS });
+  s.ticqet.set(TUE6, [{ id: 'mtn', seats: ['17'] }]);
+  s.ticqet.set(TUE6, [{ id: 'ev', seats: hours(12, 20) }], PITCH_B); // an event, 12-8 PM
+  assert.deepEqual(await playedTuesday(s), [
+    { ...TUE_ROW, facility: 'Multi-Purpose Court', client: 'MTN', time: '5-6 PM', hours: 1, played: 'Yes', note: 'Part of their usual hours' },
+    { ...TUE_ROW, facility: '5-a-side Pitch A', client: 'BSC', time: '5-7 PM', hours: 2, played: 'No', note: 'Not booked on Ticqet' },
+    { ...TUE_ROW, facility: '5-a-side Pitch B', client: 'KESA', time: '5-7 PM', hours: 2, played: 'No', note: 'Event booked' },
+  ]);
+});
+
+test('Played: two bookings inside one usual session give their hours, joined', async () => {
+  const regulars = [{ client: 'Vets', facility: 'Multi-Purpose Court', day: 'Tuesday', start: '19:00', end: '23:00', type: 'Monthly', from: null, until: null }];
+  const s = setup({ regulars });
+  s.ticqet.set(TUE6, [{ id: 'v1', seats: ['19'] }, { id: 'v2', seats: ['21', '22'] }]);
+  assert.deepEqual(await playedTuesday(s), [
+    { ...TUE_ROW, facility: 'Multi-Purpose Court', client: 'Vets', time: '7-8 PM + 9-11 PM', hours: 3, played: 'Yes', note: 'Part of their usual hours' },
+  ]);
+});
+
+test('Played: moved and cancelled by Schedule Changes', async () => {
+  const s = setup({ settings: { facilities: FACILITIES }, regulars: TUE_TEAMS, changes: [
+    { date: '2026-10-06', facility: '', client: 'MTN', newTime: '12:00-14:00', reason: 'Car-free day' },
+    { date: '2026-10-06', facility: '', client: 'BSC', newTime: 'Cancelled', reason: 'Umuganda' },
+    { date: '2026-10-06', facility: '', client: 'KESA', newTime: 'Cancelled', reason: '' },
+  ] });
+  assert.deepEqual(await playedTuesday(s), [
+    { ...TUE_ROW, facility: 'Multi-Purpose Court', client: 'MTN', time: '12 PM-2 PM', hours: 2, played: 'Yes', note: 'Moved (Schedule Changes): Car-free day' },
+    { ...TUE_ROW, facility: '5-a-side Pitch A', client: 'BSC', time: '5-7 PM', hours: 2, played: 'No', note: 'Cancelled (Schedule Changes): Umuganda' },
+    { ...TUE_ROW, facility: '5-a-side Pitch B', client: 'KESA', time: '5-7 PM', hours: 2, played: 'No', note: 'Cancelled (Schedule Changes)' },
+  ]);
+});
+
+test('Played: days missed while the agent was off are caught up; dates never read are not recorded', async () => {
+  const regulars = [...REGULARS, { client: 'Sunday League', facility: 'Multi-Purpose Court', day: 'Sunday', start: '08:00', end: '10:00', type: 'Monthly', from: null, until: null }];
+  const s = setup({ at: '2026-10-05T22:00:00Z', regulars }); // Mon 5 Oct, 22:00: Sun 4 was never read
+  s.ticqet.set(TUE6, [{ id: 'mtn', seats: ['17', '18'] }]);
+  await s.engine.tick();
+  s.clock.set('2026-10-07T00:05:00Z'); // off all Tuesday, back on Wednesday
+  await s.make().tick();
+  assert.deepEqual(loadPlayed(), [
+    { date: '2026-10-05', day: 'Mon', facility: 'Multi-Purpose Court', client: 'RwandAir', time: '5-7 PM', hours: 2, played: 'No', note: 'Not booked on Ticqet' },
+    { date: '2026-10-06', day: 'Tue', facility: 'Multi-Purpose Court', client: 'MTN', time: '5-7 PM', hours: 2, played: 'Yes', note: '' },
+  ]);
+});

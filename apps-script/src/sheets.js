@@ -9,11 +9,13 @@ import { nowInZone, dayFromLabel, shortDate, isoDate } from '../../src/time.js';
 import { slotsToRanges, rangesText } from '../../src/bookings.js';
 import { matchRegular } from '../../src/regulars.js';
 import { resolveFacility, nameKey } from '../../src/facilities.js';
+import { toISODate } from '../../src/workbook.js';
 
 export const TABS = {
   status: 'Status',
   changes: 'Schedule Changes',
   log: 'Bookings Log',
+  played: 'Played',
   contacts: 'Contacts',
   regulars: 'Regular Clients',
   settings: 'Settings',
@@ -164,6 +166,54 @@ export function writeRegularStatuses(ss, statuses) {
   }
 }
 
+// The Played rows recorded during the run, below the last row. Dates are date
+// cells at noon UTC, which is the same calendar day in Kigali.
+export function appendPlayedRows(ss, rows) {
+  if (!rows || !rows.length) return;
+  const sh = ss.getSheetByName(TABS.played);
+  if (!sh) return;
+  const at = Math.max(sh.getLastRow(), 4) + 1;
+  const values = rows.map((r) => {
+    const [y, m, d] = r.date.split('-').map(Number);
+    return [new Date(Date.UTC(y, m - 1, d, 12)), r.day, r.facility, r.client, r.time, r.hours, r.played, r.note || ''];
+  });
+  playedFormats(sh, at, values.length);
+  sh.getRange(at, 1, values.length, 8).setValues(values);
+}
+
+// The Played tab's rows dated `sinceIso` or later, as the weekly report reads
+// them: a date cell or a date typed as text, Played "Yes" (or "y") or not, and
+// the hours as typed ("1,5" is 1.5). Rows without a team are skipped.
+export function readPlayed(ss, sinceIso) {
+  const sh = ss.getSheetByName(TABS.played);
+  if (!sh) return [];
+  const tz = ss.getSpreadsheetTimeZone() || ZONE;
+  const values = sh.getDataRange().getValues();
+  const hi = values.findIndex((r) => norm(r[0]) === 'date');
+  if (hi < 0) return [];
+  const head = values[hi].map(norm);
+  const c = Object.fromEntries(['date', 'day', 'facility', 'team', 'time', 'hours', 'played', 'note'].map((k) => [k, head.indexOf(k)]));
+  const text = (r, k) => (c[k] >= 0 ? String(r[c[k]] ?? '').trim() : '');
+  const out = [];
+  for (const r of values.slice(hi + 1)) {
+    const v = c.date >= 0 ? r[c.date] : '';
+    const date = isDate(v) ? Utilities.formatDate(v, tz, 'yyyy-MM-dd') : toISODate(v);
+    if (!date || date < sinceIso || !text(r, 'team')) continue;
+    const hours = parseFloat(text(r, 'hours').replace(',', '.'));
+    out.push({
+      date,
+      day: text(r, 'day'),
+      facility: text(r, 'facility'),
+      client: text(r, 'team'),
+      time: text(r, 'time'),
+      hours: Number.isNaN(hours) ? 0 : hours,
+      played: /^\s*y(es)?\s*$/i.test(text(r, 'played')) ? 'Yes' : 'No',
+      note: text(r, 'note'),
+    });
+  }
+  return out;
+}
+
 // ---------- setup ----------
 
 function header(sh, row, labels, widths) {
@@ -179,6 +229,18 @@ function title(sh, text, note) {
 }
 
 const list = (values) => SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(false).build();
+
+// Played: Yes or No, other values allowed (they count as No).
+const yesNoList = () => SpreadsheetApp.newDataValidation().requireValueInList(['Yes', 'No'], true).setAllowInvalid(true).build();
+
+// Played rows: dates as dd/mm/yyyy, the text columns as text ("5-7 PM" is not
+// a time), and the Yes/No list.
+function playedFormats(sh, row, rows) {
+  sh.getRange(row, 1, rows, 1).setNumberFormat('dd/mm/yyyy');
+  sh.getRange(row, 2, rows, 4).setNumberFormat('@');
+  sh.getRange(row, 8, rows, 1).setNumberFormat('@');
+  sh.getRange(row, 7, rows, 1).setDataValidation(yesNoList());
+}
 
 // The Type of a regular client: a drop-down that still takes other values.
 const typeList = () => SpreadsheetApp.newDataValidation().requireValueInList(['Monthly', 'Books when coming'], true)
@@ -204,6 +266,7 @@ function isoOfCell(v, tz) {
 }
 
 const FACILITIES_NOTE = 'Every facility with Watch = Yes is watched. The Ticqet ID is the code at the end of its link on ticqet.rw.';
+const PLAYED_NOTE = 'One row per regular team\'s usual session, written each night. Played = Yes when their slot was booked on Ticqet. Before the Monday report, change Played to No if a team did not come, or to Yes if they played without a booking.';
 const REGULARS_NOTE_V1 = 'Their hours are never announced as new bookings. Times like 17:00. Dates like 31/10/2026; leave From/Until empty if ongoing.';
 const REGULARS_NOTE = 'One row per day a team plays. Type: Monthly (blocked on Ticqet for the month) or Books when coming (booked when they confirm). Leave From/Until empty unless a team starts later or stops. Check the Agent status column a few minutes after a change.';
 const CHANGES_NOTE_V1 = 'For one-off changes: car-free day, Umuganda, an event, a team not coming. New time like 12:00-14:00, or Cancelled; leave it empty for a note. Tick Email everyone when the row is ready - the agent emails it within 5 minutes and uses it in reminders and the daily update.';
@@ -251,6 +314,13 @@ const BUILDERS = {
       [150, 170, 150, 130, 230, 60, 140, 150, 190]);
     sh.getRange('A:E').setNumberFormat('@');
     sh.getRange('G:I').setNumberFormat('@');
+  },
+
+  [TABS.played](sh) {
+    title(sh, 'Regular teams\' sessions', PLAYED_NOTE);
+    sh.getRange(2, 1).setWrap(false);
+    header(sh, 4, ['Date', 'Day', 'Facility', 'Team', 'Time', 'Hours', 'Played', 'Note'], [95, 50, 170, 160, 110, 60, 70, 320]);
+    playedFormats(sh, 5, 1000);
   },
 
   [TABS.contacts](sh, defaults) {
@@ -329,7 +399,7 @@ const BUILDERS = {
   },
 };
 
-const ORDER = [TABS.status, TABS.changes, TABS.log, TABS.contacts, TABS.regulars, TABS.settings, TABS.facilities, TABS.preview];
+const ORDER = [TABS.status, TABS.changes, TABS.log, TABS.played, TABS.contacts, TABS.regulars, TABS.settings, TABS.facilities, TABS.preview];
 
 // Create every missing tab, in order. Returns the names of the tabs created.
 export function setupTabs(ss, defaults) {

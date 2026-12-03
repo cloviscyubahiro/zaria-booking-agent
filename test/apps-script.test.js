@@ -272,7 +272,7 @@ test('setup creates the tabs and the 5-minute timer; the first check is silent',
   await g.run('setup');
 
   assert.deepEqual(g.ss.getSheets().map((s) => s.getName()),
-    ['Status', 'Schedule Changes', 'Bookings Log', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview'], 'Sheet1 removed');
+    ['Status', 'Schedule Changes', 'Bookings Log', 'Played', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview'], 'Sheet1 removed');
   assert.deepEqual(g.triggers, [{ fn: 'runAgent', minutes: 5 }]);
   assert.equal(g.sent.length, 0, 'nothing emailed: channel is Preview and no emails are filled in yet');
 
@@ -588,7 +588,7 @@ test('the sheet the court-only version made is upgraded in place, and the pitche
   // The sheet: pitch IDs filled in, new settings rows, a Facility column, the
   // pitches' timetable, and the Schedule Changes tab - nothing typed was lost.
   assert.deepEqual(g.ss.getSheets().map((s) => s.getName()),
-    ['Status', 'Schedule Changes', 'Bookings Log', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview']);
+    ['Status', 'Schedule Changes', 'Bookings Log', 'Played', 'Contacts', 'Regular Clients', 'Settings', 'Facilities', 'Preview']);
   assert.deepEqual(g.sheet('Facilities').rows().slice(3).map((r) => r.slice(0, 4)), [
     ['Multi-Purpose Court', COURT, 'Yes', ''],
     ['5-a-side Pitch A', PITCH_A, 'Yes', ''],
@@ -941,4 +941,29 @@ test('the clearDates fix empties the old dates at the pitches once', async () =>
   g.at('2026-12-03T08:05:00Z');
   await g.run('runAgent');
   assert.equal(sh.get(5, 8), '31/10/2026', 'applied once');
+});
+
+test('the Played tab is added after the Bookings Log and filled at the first run after midnight in Kigali', async () => {
+  const g = makeGoogle('2026-10-08T21:55:00Z'); // Thu 8 Oct, 23:55 in Kigali
+  vm.runInContext(code, g.context);
+  g.ticqet.add('Thursday 08 October 2026', 'mtn', ['17', '18']); // MTN's usual Thursday hours
+  await g.run('setup');
+  assert.deepEqual(g.ss.getSheets().map((s) => s.getName()).slice(2, 4), ['Bookings Log', 'Played']);
+  const sh = g.sheet('Played');
+  assert.equal(sh.get(1, 1), "Regular teams' sessions");
+  assert.equal(sh.get(2, 1), 'One row per regular team\'s usual session, written each night. Played = Yes when their slot was booked on Ticqet. Before the Monday report, change Played to No if a team did not come, or to Yes if they played without a booking.');
+  assert.deepEqual(sh.rows()[3], ['Date', 'Day', 'Facility', 'Team', 'Time', 'Hours', 'Played', 'Note']);
+  assert.equal(sh.rows().length, 4, 'nothing before midnight');
+
+  g.at('2026-10-08T22:05:00Z'); // Fri 9 Oct, 00:05 in Kigali
+  await g.run('runAgent');
+  const rows = sh.rows().slice(4);
+  assert.equal(rows.length, 1, 'one row per regular session of Thu 8 Oct');
+  assert.equal(rows[0][0].toISOString(), '2026-10-08T12:00:00.000Z', 'a date cell: Thu 8 Oct in Kigali');
+  assert.deepEqual(rows[0].slice(1), ['Thu', 'Multi-Purpose Court', 'MTN', '5-7 PM', 2, 'Yes', '']);
+  assert.ok(sh.validations.some((v) => v.col === 7 && v.rule.list && [...v.rule.list].join() === 'Yes,No' && v.rule.allowInvalid === true), 'Played: Yes or No');
+
+  g.at('2026-10-08T22:10:00Z');
+  await g.run('runAgent');
+  assert.equal(sh.rows().length, 5, 'recorded once');
 });
