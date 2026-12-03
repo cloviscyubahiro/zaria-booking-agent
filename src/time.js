@@ -189,6 +189,18 @@ export function clockLabelMinutes(totalMinutes) {
 }
 
 // Very compact range for dense messages, e.g. (17, 19) -> "5-7PM", (10, 12) -> "10AM-12PM".
+// "8 AM-5 PM", "8-10 AM", "12 PM-11 PM", "8 AM-12 AM": hours with a space
+// before AM/PM (the free slots email). AM/PM is said once only when both ends
+// share it, the range reads forward, and it stays within one half of the day
+// (so 8 AM to midnight is not "8-12 AM").
+export function spacedRange(startHour, endHour) {
+  const mer = (h) => (h % 24 < 12 ? 'AM' : 'PM');
+  const h12 = (h) => h % 12 || 12;
+  const sameHalf = Math.floor(startHour / 12) === Math.floor((endHour - 1) / 12);
+  if (mer(startHour) === mer(endHour) && h12(startHour) < h12(endHour) && sameHalf) return `${h12(startHour)}-${h12(endHour)} ${mer(endHour)}`;
+  return `${h12(startHour)} ${mer(startHour)}-${h12(endHour)} ${mer(endHour)}`;
+}
+
 export function compactRange(startHour, endHour) {
   const mer = (h) => (h < 12 || h === 24 ? 'AM' : 'PM');
   const h12 = (h) => {

@@ -806,3 +806,27 @@ test('an upgraded sheet whose Reminder 2 says 15 has it emptied once; a 15 typed
   await g.run('runAgent');
   assert.equal(settings.get(row, 2), '15', 'a value typed later is kept');
 });
+
+test('the free slots email is a timetable: the Preview tab says so, the email carries the grid', async () => {
+  const g = makeGoogle('2026-10-07T03:50:00Z'); // Wed 7 Oct, 5:50 in Kigali
+  vm.runInContext(code, g.context);
+  await g.run('setup');
+  goLive(g, 'Preview');
+  g.at('2026-10-07T04:30:00Z'); // 6:30: the morning update
+  await g.run('runAgent');
+  const row = g.sheet('Preview').rows().find((r) => r[1] === 'free-slots');
+  assert.equal(row[2], 'jimmy@zaria.rw');
+  assert.equal(row[3], 'Free slots this week: Wed 7 - Tue 13 Oct, open 8 AM-11 PM');
+  assert.match(String(row[4]), /\n\(sent as a timetable\)$/);
+
+  g.sheet('Settings').set(g.sheet('Settings').find('Channel'), 2, 'Email');
+  g.clearSent();
+  g.at('2026-10-08T04:30:00Z'); // Thu 8 Oct, 6:30
+  await g.run('runAgent');
+  const mail = g.sent.find((m) => /^Free slots this week/.test(m.subject));
+  assert.equal(mail.to, 'jimmy@zaria.rw');
+  assert.match(mail.htmlBody, />Free</);
+  assert.match(mail.htmlBody, />Today</);
+  assert.match(mail.body, /^Free slots this week\nThu 8 - Wed 14 Oct, open 8 AM-11 PM\nToday, Thu 8 Oct\n/);
+  assert.doesNotMatch(mail.body, /sent as a timetable/);
+});

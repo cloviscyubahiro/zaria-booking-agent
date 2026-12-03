@@ -10,7 +10,7 @@
 // Several facilities are watched (the Multi-Purpose Court and the 5-a-side
 // pitches), so every booking line starts with the facility's name.
 
-import { shortDate, formatRange, compactRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso } from './time.js';
+import { shortDate, formatRange, compactRange, spacedRange, clockLabel, clockLabelMinutes, joinNames, dayFromIso } from './time.js';
 import { rangesText } from './bookings.js';
 import { carFreeExtra } from './changes.js';
 
@@ -321,29 +321,86 @@ export function weeklyOverview(rangeText, sections, { overnight = [], dataOk = t
   return lines.join('\n');
 }
 
-// Hours still free to offer clients (for the people who take their calls).
-// `sections` = one per facility: [{ name, days: [{ date, free, carFree? }] }],
-// `free` = [{ startHour, endHour }] or null (Ticqet not read for that date).
-// `open`/`close` = the opening hours; `asOf` = the time it was made.
+// "Court" for "Multi-Purpose Court", "Pitch A" for "5-a-side Pitch A".
+const shortName = (name) => String(name).replace(/^(5-a-side|Multi-Purpose)\s+/i, '');
+
+// "7-10 AM" from minutes since midnight; "7:30 AM-10:00 AM" when not whole hours.
+function spacedSpan(startMin, endMin) {
+  if (startMin % 60 === 0 && endMin % 60 === 0) return spacedRange(startMin / 60, endMin / 60);
+  return `${clockLabelMinutes(startMin)}-${clockLabelMinutes(endMin)}`;
+}
+
+// "Wed 2 - Tue 8 Dec", or "Mon 28 Dec - Sun 3 Jan" across months.
+function weekRange(a, b) {
+  const first = dayText(a);
+  return a.y === b.y && a.m === b.m ? `${first.split(' ').slice(0, 2).join(' ')} - ${dayText(b)}` : `${first} - ${dayText(b)}`;
+}
+
+const hourLabel = (h) => `${h % 12 || 12} ${h % 24 < 12 ? 'AM' : 'PM'}`;
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+// Hours still free to offer clients (for the people who take their calls), for
+// the week ahead. `sections` = one per facility: [{ name, days: [{ date, free,
+// carFree?, umuganda? }] }], `free` = [{ startHour, endHour }] or null (Ticqet
+// not read for that date). `open`/`close` = the opening hours; `asOf` = the
+// time it was made. Returns { text, html }: the text day by day (the email's
+// text part, the Preview tab), and the timetable for the email - one grid per
+// facility, hours down the side, days across, "Free" in every free hour.
 export function freeSlots(sections, { open, close, asOf }) {
   const days = sections[0].days;
-  const lines = [
-    `${HEAD}: Free slots, ${dayText(days[0].date)} - ${dayText(days[days.length - 1].date)}`,
-    `Hours not booked on Ticqet and not a regular team's, between ${compactRange(open, close)}.`,
+  const range = weekRange(days[0].date, days[days.length - 1].date);
+  const hours = spacedRange(open, close);
+  const freeText = (free) => {
+    if (!free) return 'not read - check Ticqet';
+    return free.length ? free.map((r) => spacedRange(r.startHour, r.endHour)).join(', ') : 'full';
+  };
+
+  const notes = [];
+  days.forEach((d, i) => {
+    const label = dayText(d.date);
+    const carFree = [...new Set(sections.map((s) => s.days[i].carFree).filter(Boolean).map((c) => spacedSpan(c.start, c.end)))];
+    for (const span of carFree) notes.push(`${label}: car-free day ${span}.`);
+    const u = sections.map((s) => s.days[i].umuganda).find(Boolean);
+    if (u) notes.push(`${label}: Umuganda ${spacedSpan(u.start, u.end)}.`);
+    if (sections.some((s) => !s.days[i].free)) notes.push(`${label}: not read from Ticqet - check Ticqet.`);
+  });
+  const asOfLine = `As of ${asOf}. Check Ticqet before you confirm a time: it may have been booked since.`;
+
+  const text = [`${HEAD}: Free slots this week`, `${range}, open ${hours}`];
+  days.forEach((d, i) => {
+    text.push(i === 0 ? `Today, ${dayText(d.date)}` : dayText(d.date));
+    for (const sec of sections) text.push(`${shortName(sec.name)}: ${freeText(sec.days[i].free)}`);
+  });
+  text.push(...notes, asOfLine);
+
+  // Inline styles only (email apps drop style sheets).
+  const NAVY = '#093254';
+  const GREY = '#5b6475';
+  const cell = 'height:17px;padding:0;border:1px solid #ffffff;text-align:center;font-size:10px;';
+  const html = [
+    '<div style="max-width:400px">',
+    `<p style="margin:0 0 4px;font-size:14px;color:${GREY}">${escHtml(range)} &middot; open ${escHtml(hours)}</p>`,
+    `<p style="margin:0 0 8px;font-size:13px;color:${GREY}">Free = you can offer it. Grey = booked, a regular team's hours, or Umuganda.</p>`,
   ];
   for (const sec of sections) {
-    lines.push(`${sec.name}:`);
-    sec.days.forEach((d, i) => {
-      const label = `${i === 0 ? 'Today' : dayText(d.date)}${d.carFree ? ` (car-free day ${minuteSpan(d.carFree.start, d.carFree.end)})` : ''}`;
-      let what;
-      if (!d.free) what = 'not read from Ticqet - check Ticqet';
-      else if (!d.free.length) what = 'full';
-      else what = d.free.map((r) => compactRange(r.startHour, r.endHour)).join(', ');
-      lines.push(`${label}: ${what}`);
-    });
+    html.push(`<p style="margin:14px 0 4px;font-size:15px;font-weight:bold;color:${NAVY}">${escHtml(sec.name)}</p>`);
+    html.push('<table style="border-collapse:collapse;width:100%;table-layout:fixed">');
+    const head = sec.days.map((d, i) => `<th style="padding:2px 0;font-size:10.5px;font-weight:bold;color:${NAVY};text-align:center">${i === 0 ? 'Today' : dayText(d.date).split(' ')[0]}<br><span style="color:${GREY}">${d.date.d}</span></th>`);
+    html.push(`<tr><th style="width:40px"></th>${head.join('')}</tr>`);
+    for (let h = open; h < close; h++) {
+      const cells = sec.days.map((d) => {
+        if (!d.free) return `<td style="${cell}background:#e3e6eb;color:${GREY}">?</td>`;
+        return d.free.some((r) => h >= r.startHour && h < r.endHour)
+          ? `<td style="${cell}background:#c8e6c9;color:#1b5e20;font-weight:bold">Free</td>`
+          : `<td style="${cell}background:#e3e6eb"></td>`;
+      });
+      html.push(`<tr><td style="width:40px;padding:0 4px 0 0;font-size:10px;color:${GREY};text-align:right;white-space:nowrap">${hourLabel(h)}</td>${cells.join('')}</tr>`);
+    }
+    html.push('</table>');
   }
-  lines.push(`As of ${asOf}. Check Ticqet before you confirm a time: it may have been booked since.`);
-  return lines.join('\n');
+  for (const line of [...notes, asOfLine]) html.push(`<p style="margin:8px 0 0;font-size:13px;color:${GREY}">${escHtml(line)}</p>`);
+  html.push('</div>');
+  return { text: text.join('\n'), html: html.join('\n') };
 }
 
 // ---------- schedule changes (from the admin, via the sheet) ----------

@@ -770,7 +770,7 @@ export class Engine {
   // Send one text to several people. A failure for one person never stops the
   // others. A daily cap protects against runaway costs if something goes wrong;
   // booking alerts stop a little earlier so reminders and updates still go out.
-  async send(kind, text, to) {
+  async send(kind, text, to, extra = {}) {
     if (!to.length) {
       log.warn(`[engine] nobody is set to receive "${kind}" messages`);
       return 0;
@@ -794,7 +794,7 @@ export class Engine {
       }
       this.jobs[countKey] = count + 1;
       try {
-        const res = await this.sender.send({ to: addr, text, kind });
+        const res = await this.sender.send({ to: addr, text, kind, ...extra });
         if (res && res.ok === false) log.warn(`[send] ${kind} to ${mask(addr)} failed${res.error ? `: ${res.error}` : ''}`);
         else ok += 1;
       } catch (err) {
@@ -1042,10 +1042,11 @@ export class Engine {
     const days = dateWindow(today, FREE_SLOT_DAYS);
     const sections = this.facilities.map((f) => ({
       name: f.name,
-      days: days.map((d) => ({ date: dateOf(d), free: this.freeHoursOn(f, dateOf(d), n), carFree: this.carFreeOn(d, f.name) })),
+      days: days.map((d) => ({ date: dateOf(d), free: this.freeHoursOn(f, dateOf(d), n), carFree: this.carFreeOn(d, f.name), umuganda: this.umugandaOn(d) })),
     }));
     const { open, close } = this.openingHours();
-    await this.send('free-slots', fmt.freeSlots(sections, { open, close, asOf: clockLabelMinutes(this.minuteOfDay(n)) }), to);
+    const { text, html } = fmt.freeSlots(sections, { open, close, asOf: clockLabelMinutes(this.minuteOfDay(n)) });
+    await this.send('free-slots', text, to, { html }); // the timetable, for senders that do HTML
   }
 
   // Alerts held overnight normally ride along with the morning update. If that

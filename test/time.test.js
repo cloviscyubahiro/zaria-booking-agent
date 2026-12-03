@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ticqetLabel, weekdayOf, formatRange, compactRange, dateWindow, clockLabel, shortDate, WEEKDAYS,
-  dayFromLabel, nowInZone, nowAtOffset, zoneSupported, addDays, isLastSaturday, joinNames,
+  dayFromLabel, nowInZone, nowAtOffset, zoneSupported, addDays, isLastSaturday, joinNames, spacedRange,
 } from '../src/time.js';
 import { resolveFacility, KNOWN_FACILITIES } from '../src/facilities.js';
 
@@ -86,4 +86,14 @@ test('clockLabel and shortDate', () => {
   assert.equal(clockLabel(17), '5:00 PM');
   assert.equal(clockLabel(9), '9:00 AM');
   assert.equal(shortDate(2026, 10, 1), 'Thu 1 Oct');
+});
+
+test('spacedRange: hours with a space before AM/PM, shared only when it reads right', () => {
+  assert.equal(spacedRange(8, 17), '8 AM-5 PM');
+  assert.equal(spacedRange(8, 10), '8-10 AM');
+  assert.equal(spacedRange(22, 23), '10-11 PM');
+  assert.equal(spacedRange(12, 23), '12 PM-11 PM');
+  assert.equal(spacedRange(11, 13), '11 AM-1 PM');
+  assert.equal(spacedRange(23, 24), '11 PM-12 AM');
+  assert.equal(spacedRange(8, 24), '8 AM-12 AM', 'open until midnight is not "8-12 AM"');
 });

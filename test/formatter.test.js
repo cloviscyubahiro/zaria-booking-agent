@@ -250,3 +250,64 @@ test('whatsNew: the text, and its variants', () => {
     /, and attendants get reminders 60 and 15 minutes before\.\n/);
   assert.equal(toEmail(fmt.whatsNew({ adminName: 'Clovis' }), { kind: 'whats-new' }).subject, 'Booking emails have changed');
 });
+
+// ---------- the free-slots timetable ----------
+const D = (d) => ({ y: 2026, m: 12, d });
+const SECTIONS = [
+  { name: 'Multi-Purpose Court', days: [{ date: D(2), free: [] }, { date: D(3), free: null }] },
+  { name: '5-a-side Pitch A', days: [
+    { date: D(2), free: [{ startHour: 8, endHour: 17 }, { startHour: 22, endHour: 23 }] },
+    { date: D(3), free: [{ startHour: 8, endHour: 10 }], carFree: { start: 420, end: 600 } }] },
+];
+
+test('free slots: the text part, day by day, with short names and notes', () => {
+  assert.equal(fmt.freeSlots(SECTIONS, { open: 8, close: 23, asOf: '6:30 AM' }).text, [
+    'ZARIA COURT: Free slots this week',
+    'Wed 2 - Thu 3 Dec, open 8 AM-11 PM',
+    'Today, Wed 2 Dec', 'Court: full', 'Pitch A: 8 AM-5 PM, 10-11 PM',
+    'Thu 3 Dec', 'Court: not read - check Ticqet', 'Pitch A: 8-10 AM',
+    'Thu 3 Dec: car-free day 7-10 AM.',
+    'Thu 3 Dec: not read from Ticqet - check Ticqet.',
+    'As of 6:30 AM. Check Ticqet before you confirm a time: it may have been booked since.',
+  ].join('\n'));
+});
+
+test('free slots: across two months, and an Umuganda note', () => {
+  const sections = [{ name: '5-a-side Pitch B', days: [
+    { date: { y: 2026, m: 12, d: 26 }, free: [{ startHour: 11, endHour: 13 }], umuganda: { start: 480, end: 660 } },
+    { date: { y: 2027, m: 1, d: 1 }, free: [{ startHour: 23, endHour: 24 }] },
+  ] }];
+  const { text } = fmt.freeSlots(sections, { open: 8, close: 24, asOf: '6:30 AM' });
+  assert.match(text, /^ZARIA COURT: Free slots this week\nSat 26 Dec - Fri 1 Jan, open 8 AM-12 AM\nToday, Sat 26 Dec\nPitch B: 11 AM-1 PM\nFri 1 Jan\nPitch B: 11 PM-12 AM\nSat 26 Dec: Umuganda 8-11 AM\.\n/);
+});
+
+test('free slots: the HTML grid has "Free" in every free hour and "?" for a date not read', () => {
+  const { html } = fmt.freeSlots(SECTIONS, { open: 8, close: 23, asOf: '6:30 AM' });
+  assert.equal((html.match(/>Free</g) || []).length, 12);
+  assert.equal((html.match(/>\?</g) || []).length, 15);
+  assert.match(html, />8 AM</);
+  assert.match(html, />10 PM</);
+  assert.doesNotMatch(html, />11 PM</);
+  assert.match(html, /#c8e6c9/);
+  assert.match(html, />Today</);
+  assert.match(html, /Wed 2 - Thu 3 Dec &middot; open 8 AM-11 PM/);
+  assert.match(html, /Free = you can offer it\. Grey = booked, a regular team's hours, or Umuganda\./);
+  assert.match(html, /border-collapse:collapse;width:100%;table-layout:fixed/);
+  assert.match(html, /As of 6:30 AM\. Check Ticqet before you confirm a time/);
+  assert.doesNotMatch(html, /<script|<style/i, 'inline styles only');
+});
+
+test('free slots: open until midnight labels the rows up to 11 PM', () => {
+  assert.match(fmt.freeSlots(SECTIONS, { open: 7, close: 24, asOf: '6:30 AM' }).html, />11 PM</);
+});
+
+test('toEmail puts a given HTML body inside the wrapper', () => {
+  const { text } = fmt.freeSlots(SECTIONS, { open: 8, close: 23, asOf: '6:30 AM' });
+  const e = toEmail(text, { kind: 'free-slots', html: '<table>X</table>' });
+  assert.equal(e.subject, 'Free slots this week: Wed 2 - Thu 3 Dec, open 8 AM-11 PM');
+  assert.match(e.html, /<table>X<\/table>/);
+  assert.match(e.html, /Zaria Court<\/p>/, 'the usual wrapper: label, title, footer');
+  assert.doesNotMatch(e.html, /Pitch A: 8 AM-5 PM/);
+  assert.equal(e.text, toEmail(text, { kind: 'free-slots' }).text, 'the text part is the day-by-day text, as for any email');
+  assert.match(e.text, /^Free slots this week\nWed 2 - Thu 3 Dec, open 8 AM-11 PM\nToday, Wed 2 Dec\n/);
+});

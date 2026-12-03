@@ -976,18 +976,19 @@ test('free slots: each morning, the hours to offer clients - not booked, not a r
   const free = s.phone.kind('free-slots');
   assert.deepEqual(to(free), [FREE], 'only the people ticked for Free slots');
   assert.equal(free[0].text, [
-    'ZARIA COURT: Free slots, Mon 26 Oct - Sun 1 Nov',
-    'Hours not booked on Ticqet and not a regular team\'s, between 8AM-11PM.',
-    'Multi-Purpose Court:',
-    'Today: 8-10AM, 12-11PM',
-    'Tue 27 Oct: 8AM-5PM, 7-8PM, 9-11PM', // MTN 5-7 PM is not offered, even though it is not on Ticqet
-    'Wed 28 Oct: 8AM-11PM',
-    'Thu 29 Oct: 8AM-11PM',
-    'Fri 30 Oct: 8AM-11PM',
-    'Sat 31 Oct: 11AM-12PM', // Umuganda until 11 AM, an event from 12 PM
-    'Sun 1 Nov: 8AM-11PM',
+    'ZARIA COURT: Free slots this week',
+    'Mon 26 Oct - Sun 1 Nov, open 8 AM-11 PM',
+    'Today, Mon 26 Oct', 'Court: 8-10 AM, 12 PM-11 PM',
+    'Tue 27 Oct', 'Court: 8 AM-5 PM, 7-8 PM, 9-11 PM', // MTN 5-7 PM is not offered, even though it is not on Ticqet
+    'Wed 28 Oct', 'Court: 8 AM-11 PM',
+    'Thu 29 Oct', 'Court: 8 AM-11 PM',
+    'Fri 30 Oct', 'Court: 8 AM-11 PM',
+    'Sat 31 Oct', 'Court: 11 AM-12 PM', // Umuganda until 11 AM, an event from 12 PM
+    'Sun 1 Nov', 'Court: 8 AM-11 PM',
+    'Sat 31 Oct: Umuganda 8-11 AM.',
     'As of 6:30 AM. Check Ticqet before you confirm a time: it may have been booked since.',
   ].join('\n'));
+  assert.match(free[0].html, />Free</, 'the timetable goes along for the email');
   s.clock.set('2026-10-26T07:30:00Z');
   await s.engine.minuteTick();
   assert.equal(s.phone.kind('free-slots').length, 1, 'once a day');
